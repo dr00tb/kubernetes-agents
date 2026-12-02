@@ -31,10 +31,9 @@ type Error struct {
 
 func (e *Error) Error() string { return fmt.Sprintf("GitHub %d: %s", e.Status, e.Message) }
 
-// Client is a GitHub API client for one repository.
+// Client is a GitHub API client.
 type Client struct {
 	API   string // https://api.github.com
-	Repo  string // owner/name
 	Token string
 	HTTP  *http.Client
 }
@@ -95,10 +94,10 @@ func (c *Client) json(ctx context.Context, method, p string, body, out any) erro
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// MainTarball returns the commit SHA of main and a gzipped tarball of it.
-// The caller closes the reader.
-func (c *Client) MainTarball(ctx context.Context) (string, io.ReadCloser, error) {
-	repo := "/repos/" + c.Repo
+// MainTarball returns the commit SHA of main of repo (owner/name) and a
+// gzipped tarball of it. The caller closes the reader.
+func (c *Client) MainTarball(ctx context.Context, repoName string) (string, io.ReadCloser, error) {
+	repo := "/repos/" + repoName
 	resp, err := c.do(ctx, http.MethodGet, repo+"/commits/main", nil, "application/vnd.github.sha")
 	if err != nil {
 		return "", nil, err
@@ -138,7 +137,8 @@ func StripAttribution(s string) string {
 }
 
 // Validate checks pr against the limits and the allowed path prefixes, and
-// strips attribution lines from its body.
+// strips attribution lines from its body. With no prefixes, any path outside
+// .github/ is allowed: workflows run with the repository's secrets.
 func Validate(pr *PullRequest, prefixes []string) error {
 	pr.Title = strings.TrimSpace(pr.Title)
 	pr.Body = StripAttribution(pr.Body)
@@ -156,8 +156,14 @@ func Validate(pr *PullRequest, prefixes []string) error {
 	}
 	total := 0
 	for p, content := range pr.Files {
-		if path.Clean(p) != p || strings.HasPrefix(p, "/") || !hasPrefix(p, prefixes) {
+		if path.Clean(p) != p || strings.HasPrefix(p, "/") || p == ".." || strings.HasPrefix(p, "../") {
+			return fmt.Errorf("%s: not a clean relative path", p)
+		}
+		if len(prefixes) > 0 && !hasPrefix(p, prefixes) {
 			return fmt.Errorf("%s: only files under %s can be changed", p, strings.Join(prefixes, ", "))
+		}
+		if len(prefixes) == 0 && strings.HasPrefix(p, ".github/") {
+			return fmt.Errorf("%s: files under .github/ cannot be changed", p)
 		}
 		if content != nil {
 			total += len(*content)
@@ -178,11 +184,11 @@ func hasPrefix(p string, prefixes []string) bool {
 	return false
 }
 
-// Open commits pr's files on top of main to branch and opens a pull request
+// Open commits pr's files on top of main of repo to branch and opens a pull request
 // for it, or updates the one already open for that branch. footer is appended
 // to the description. It returns the pull request's URL.
-func (c *Client) Open(ctx context.Context, pr *PullRequest, branch, footer string) (string, error) {
-	repo := "/repos/" + c.Repo
+func (c *Client) Open(ctx context.Context, repoName string, pr *PullRequest, branch, footer string) (string, error) {
+	repo := "/repos/" + repoName
 	var ref struct {
 		Object struct {
 			SHA string `json:"sha"`
@@ -274,7 +280,7 @@ func (c *Client) Open(ctx context.Context, pr *PullRequest, branch, footer strin
 		return "", err
 	}
 	body := pr.Body + "\n\n---\n" + footer
-	owner, _, _ := strings.Cut(c.Repo, "/")
+	owner, _, _ := strings.Cut(repoName, "/")
 	var open []struct {
 		Number int `json:"number"`
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -18,9 +19,12 @@ import (
 )
 
 type fakeAX struct {
-	mu      sync.Mutex
-	calls   []string
-	created []axapi.TaskSpec
+	mu         sync.Mutex
+	calls      []string
+	created    []axapi.TaskSpec
+	states     map[string]string
+	deleted    map[string]bool
+	workspaces []string
 }
 
 func (f *fakeAX) log(s string)                                       { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
@@ -35,7 +39,42 @@ func (f *fakeAX) CreateTask(ctx context.Context, s axapi.TaskSpec) error {
 }
 func (f *fakeAX) ResumeTask(ctx context.Context, n string) error  { f.log("resume " + n); return nil }
 func (f *fakeAX) SuspendTask(ctx context.Context, n string) error { f.log("suspend " + n); return nil }
-func (f *fakeAX) DeleteTask(ctx context.Context, n string) error  { f.log("delete " + n); return nil }
+func (f *fakeAX) DeleteTask(ctx context.Context, n string) error {
+	f.mu.Lock()
+	f.deleted[n] = true
+	f.mu.Unlock()
+	f.log("delete " + n)
+	return nil
+}
+func (f *fakeAX) DeleteWorkspace(ctx context.Context, n string) error {
+	f.log("delete workspace " + n)
+	return nil
+}
+func (f *fakeAX) Workspaces(ctx context.Context) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.workspaces, nil
+}
+
+// Tasks reports every created task as running, unless states says otherwise.
+func (f *fakeAX) Tasks(ctx context.Context) ([]axapi.TaskInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []axapi.TaskInfo
+	seen := map[string]bool{}
+	for _, s := range f.created {
+		if seen[s.Name] || f.deleted[s.Name] {
+			continue
+		}
+		seen[s.Name] = true
+		st := axapi.StateRunning
+		if v, ok := f.states[s.Name]; ok {
+			st = v
+		}
+		out = append(out, axapi.TaskInfo{Name: s.Name, State: st, Labels: s.Labels})
+	}
+	return out, nil
+}
 
 type fakeSignal struct {
 	mu   sync.Mutex
@@ -102,12 +141,12 @@ func testKinds(t *testing.T) map[string]*Kind {
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	e := &env{
-		ax: &fakeAX{}, sig: &fakeSignal{}, actor: &fakeActor{},
+		ax: &fakeAX{states: map[string]string{}, deleted: map[string]bool{}}, sig: &fakeSignal{}, actor: &fakeActor{},
 		db: filepath.Join(t.TempDir(), "axh.db"),
 		cfg: &config.Config{
 			SelfURL: "http://axh:8080", Version: "test", MaxRunning: 1, MaxTasksPerHour: 6,
 			DoneTTL: 48 * time.Hour, AwaitingTTL: 168 * time.Hour, Reinvestigate: 168 * time.Hour,
-			MaxMessageChars: 450, OwnerName: "Adam",
+			MaxMessageChars: 450, OwnerName: "Adam", RunTimeout: 45 * time.Minute, GitHubRepo: "dr00tb/kubernetes",
 			ProtectedNamespace: map[string]bool{"kube-system": true},
 		},
 		kinds: testKinds(t),
@@ -331,5 +370,137 @@ func TestWorkspaceName(t *testing.T) {
 	}
 	if !strings.Contains(string(m1), "name: "+n1) || !strings.Contains(string(m1), "http://axh:8080/bin/axh?v=1") {
 		t.Fatalf("manifest: %s", m1)
+	}
+}
+
+func TestReconcileCrashed(t *testing.T) {
+	e := newEnv(t)
+	a := submit(t, e.h, "a")
+	_ = e.h.step(ctx)
+	e.ax.states[a] = axapi.StateCrashed
+	_ = e.h.step(ctx)
+	if got := e.state(a).State; got != Done {
+		t.Fatalf("crashed task: %s, want done", got)
+	}
+	if !strings.Contains(e.sig.last(), "sandbox crashed") {
+		t.Fatalf("message: %q", e.sig.last())
+	}
+}
+
+func TestReconcileSuspendedGrace(t *testing.T) {
+	e := newEnv(t)
+	now := time.Now()
+	e.h.now = func() time.Time { return now }
+	a := submit(t, e.h, "a")
+	_ = e.h.step(ctx)
+	e.ax.states[a] = axapi.StateSuspended
+	_ = e.h.step(ctx)
+	now = now.Add(time.Minute)
+	_ = e.h.step(ctx)
+	if got := e.state(a).State; got != Running {
+		t.Fatalf("within the grace period: %s, want running", got)
+	}
+	now = now.Add(2 * time.Minute)
+	_ = e.h.step(ctx)
+	if got := e.state(a).State; got != Done {
+		t.Fatalf("after the grace period: %s, want done", got)
+	}
+}
+
+func TestReconcileTimeout(t *testing.T) {
+	e := newEnv(t)
+	now := time.Now()
+	e.h.now = func() time.Time { return now }
+	a := submit(t, e.h, "a")
+	_ = e.h.step(ctx)
+	now = now.Add(46 * time.Minute)
+	_ = e.h.step(ctx)
+	if got := e.state(a); got.State != Done {
+		t.Fatalf("idle task: %+v", got)
+	}
+	if !slices.Contains(e.ax.calls, "suspend "+a) {
+		t.Fatalf("idle task not suspended: %v", e.ax.calls)
+	}
+}
+
+type failingAX struct{ *fakeAX }
+
+func (f failingAX) ResumeTask(ctx context.Context, n string) error { return errors.New("no capacity") }
+
+func TestStartFailuresCloseTask(t *testing.T) {
+	e := newEnv(t)
+	e.h.ax = failingAX{e.ax}
+	a := submit(t, e.h, "a")
+	for range maxFailures {
+		_ = e.h.step(ctx)
+	}
+	if got := e.state(a); got.State != Done || !got.NeverStarted {
+		t.Fatalf("after %d failures: %+v", maxFailures, got)
+	}
+	if !strings.Contains(e.sig.last(), "could not be started") {
+		t.Fatalf("message: %q", e.sig.last())
+	}
+}
+
+func TestCleanup(t *testing.T) {
+	e := newEnv(t)
+	a := submit(t, e.h, "a")
+	_ = e.h.step(ctx)
+	current := e.state(a).Workspace
+	e.ax.workspaces = []string{current, "oncall-0123456789", "oncall-other", "code-0123456789"}
+	// an AX task axh created but no longer tracks, and one it never created
+	e.ax.created = append(e.ax.created,
+		axapi.TaskSpec{Name: "orphan", Labels: map[string]string{"axh-kind": "oncall"}},
+		axapi.TaskSpec{Name: "someone-elses"})
+	e.h.lastCleanup = time.Time{}
+	_ = e.h.step(ctx)
+	calls := strings.Join(e.ax.calls, "\n")
+	for _, want := range []string{"delete workspace oncall-0123456789", "delete orphan"} {
+		if !strings.Contains(calls, want) {
+			t.Errorf("missing %q in\n%s", want, calls)
+		}
+	}
+	for _, not := range []string{"delete workspace " + current, "oncall-other", "code-0123456789", "someone-elses", "delete " + a} {
+		if strings.Contains(calls, not) {
+			t.Errorf("unexpected %q in\n%s", not, calls)
+		}
+	}
+}
+
+func TestRepoFor(t *testing.T) {
+	e := newEnv(t)
+	k := e.kinds["oncall"]
+	if r, err := e.h.repoFor(k, ""); err != nil || r != "dr00tb/kubernetes" {
+		t.Fatalf("default: %q %v", r, err)
+	}
+	if _, err := e.h.repoFor(k, "dr00tb/other"); err == nil {
+		t.Fatal("a kind without repos accepted another repository")
+	}
+	k.Repos = []string{"dr00tb/a", "dr00tb/b"}
+	if r, _ := e.h.repoFor(k, ""); r != "dr00tb/a" {
+		t.Fatalf("first repo: %q", r)
+	}
+	if r, err := e.h.repoFor(k, "dr00tb/b"); err != nil || r != "dr00tb/b" {
+		t.Fatalf("allowed repo: %q %v", r, err)
+	}
+	if _, err := e.h.repoFor(k, "dr00tb/c"); err == nil {
+		t.Fatal("accepted a repository the kind does not list")
+	}
+}
+
+func TestTurnSent(t *testing.T) {
+	e := newEnv(t)
+	a := submit(t, e.h, "a")
+	e.h.TurnStart(a)
+	if e.h.TurnSent(a) {
+		t.Fatal("sent before any message")
+	}
+	_ = e.h.Notify(ctx, a, "**What** x", false)
+	if !e.h.TurnSent(a) {
+		t.Fatal("not sent after notify")
+	}
+	e.h.TurnStart(a)
+	if e.h.TurnSent(a) {
+		t.Fatal("turn-start did not reset")
 	}
 }

@@ -38,4 +38,11 @@ func TestValidate(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
+	// no prefixes: anything but .github/
+	if err := Validate(&PullRequest{Title: "t", BaseSHA: base, Files: map[string]*string{"cmd/x/main.go": ptr("")}}, nil); err != nil {
+		t.Errorf("any path: %v", err)
+	}
+	if err := Validate(&PullRequest{Title: "t", BaseSHA: base, Files: map[string]*string{".github/workflows/ci.yaml": ptr("")}}, nil); err == nil {
+		t.Error(".github/ accepted")
+	}
 }

@@ -2,7 +2,7 @@
 //
 //	axh serve                         the harness (runs in the cluster)
 //	axh agent <command>               inside a task's sandbox
-//	axh run [-kind k] [-title t] goal start a task
+//	axh run [-kind k] [-repo o/r] goal start a task
 //	axh tasks                         list tasks
 package main
 
@@ -41,7 +41,8 @@ const usage = `usage: axh <command>
 
   serve                                run the harness
   agent <command>                      commands for use inside a task (axh agent for help)
-  run [-kind k] [-title t] "<goal>"    start a task
+  run [-kind k] [-repo o/r] [-title t] "<goal>"
+                                       start a task
   tasks                                list tasks
   version
 
@@ -103,7 +104,7 @@ func serve() error {
 		return fmt.Errorf("kubernetes client: %w", err)
 	}
 	messenger := &sig.Client{URL: cfg.SignalURL, RPCAddr: cfg.SignalRPCAddr, Bot: cfg.SignalBot, Owner: cfg.SignalMe}
-	repo := &github.Client{API: cfg.GitHubAPI, Repo: cfg.GitHubRepo, Token: cfg.GitHubToken}
+	repo := &github.Client{API: cfg.GitHubAPI, Token: cfg.GitHubToken}
 
 	h, err := harness.New(cfg, ax, st, messenger, kc, repo, kinds)
 	if err != nil {
@@ -181,15 +182,16 @@ func run(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	kind := fs.String("kind", "oncall", "task kind")
 	title := fs.String("title", "", "message header (default: the goal's first line)")
+	repo := fs.String("repo", "", "repository owner/name (default: the kind's first)")
 	_ = fs.Parse(args)
 	goal := strings.Join(fs.Args(), " ")
 	if goal == "" {
-		return errors.New(`usage: axh run [-kind k] [-title t] "<goal>"`)
+		return errors.New(`usage: axh run [-kind k] [-repo owner/name] [-title t] "<goal>"`)
 	}
 	var res struct {
 		Name string `json:"name"`
 	}
-	if err := api(http.MethodPost, "/api/tasks", map[string]string{"kind": *kind, "title": *title, "goal": goal}, &res); err != nil {
+	if err := api(http.MethodPost, "/api/tasks", map[string]string{"kind": *kind, "title": *title, "goal": goal, "repo": *repo}, &res); err != nil {
 		return err
 	}
 	fmt.Println(res.Name)

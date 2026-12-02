@@ -32,6 +32,14 @@ type Kind struct {
 	// Env is added to every task of this kind. It must not hold secrets:
 	// credentials are injected by the Gateway.
 	Env map[string]string `yaml:"env"`
+	// Repos are the repositories (owner/name) the kind's tasks may work on;
+	// the first is the default. Empty means GITHUB_REPO.
+	Repos []string `yaml:"repos"`
+	// PRPaths limits pull requests to these path prefixes. Unset means
+	// PR_PATH_PREFIXES; an empty list allows any path outside .github/.
+	PRPaths []string `yaml:"prPaths"`
+	// PRNote is appended to the footer of every pull request, e.g. what merging does.
+	PRNote string `yaml:"prNote"`
 
 	workspaceTemplate string
 	gateways          [][]byte

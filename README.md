@@ -25,6 +25,12 @@ axh run ──────┼─> axh serve ─gRPC─> ax-server ─> task sand
   updates the task's pull request, limited to configured paths.
 - **Limits.** At most `MAX_RUNNING` sandboxes at once and `MAX_TASKS_PER_HOUR`
   new tasks; an alert is investigated once until it resolves.
+- **Reconciliation.** A task whose sandbox crashed, vanished or stopped
+  mid-turn, or that idles past `RUN_TIMEOUT`, is closed with a message instead
+  of holding a slot. Unused workspaces and untracked tasks are deleted hourly.
+- **Tools over MCP.** The agent's `notify`, `ask` and `propose_restart` are MCP
+  tools at `/mcp`; `axh agent loop` registers them with Claude Code alongside
+  the Workspace's own MCP servers.
 - **Kinds.** Each kind of task has its own workspace (image, files, setup),
   gateway (what it can reach) and command.
 
@@ -33,7 +39,7 @@ axh run ──────┼─> axh serve ─gRPC─> ax-server ─> task sand
 ```
 axh serve                          the harness, in the cluster
 axh agent <command>                inside a sandbox; workspaces download it from axh
-axh run [-kind k] [-title t] goal  start a task          (AXH_SERVER, AXH_ADMIN_TOKEN)
+axh run [-kind k] [-repo o/r] goal start a task          (AXH_SERVER, AXH_ADMIN_TOKEN)
 axh tasks                          list tasks
 ```
 
@@ -54,6 +60,9 @@ gateway: oncall-agent
 agent: on-call agent
 branchPrefix: oncall/
 command: [/workspace/bin/axh, agent, loop]
+repos: [dr00tb/kubernetes]      # first is the default; empty: GITHUB_REPO
+prPaths: [apps/, system/]       # unset: PR_PATH_PREFIXES; []: anything outside .github/
+prNote: Merging deploys it through ArgoCD.
 env:
   CLAUDE_CODE_OAUTH_TOKEN: sk-ant-oat01-placeholder   # the gateway swaps in the real one
   CLAUDE_CONFIG_DIR: /workspace/.claude
@@ -75,7 +84,8 @@ manifest. Changing the file, or upgrading axh, creates a new one.
 |---|---|---|
 | `POST /alertmanager[/{kind}]` | Alertmanager | one task per firing alert; `oncall` without a kind |
 | `GET, POST /api/tasks` | owner | `Authorization: Bearer $AXH_ADMIN_TOKEN` |
-| `/task/*` | sandboxes | `X-Task-Token`; the same paths as the old on-call receiver |
+| `/mcp` | sandboxes | MCP tools, `X-Task-Token` |
+| `/task/*` | sandboxes | `X-Task-Token`; `axh agent` and the agent loop |
 | `GET /bin/axh` | workspace setup | this binary |
 | `GET /healthz`, `GET /status` | | |
 
@@ -91,6 +101,7 @@ Environment variables, with defaults:
 | `DB_PATH` | `/state/axh.db` (SQLite) |
 | `MAX_RUNNING`, `MAX_TASKS_PER_HOUR` | `2`, `6` |
 | `DONE_TTL`, `AWAITING_TTL`, `REINVESTIGATE_AFTER` | `48h`, `168h`, `168h` |
+| `RUN_TIMEOUT` | `45m` with no activity stops a running task |
 | `MAX_MESSAGE_CHARS` | `450` |
 | `OWNER_NAME` | `the owner` |
 | `AXH_ADMIN_TOKEN` | unset: `/api` refuses every request |
@@ -99,6 +110,12 @@ Environment variables, with defaults:
 | `GITHUB_REPO`, `GITHUB_TOKEN`, `PR_PATH_PREFIXES` | `dr00tb/kubernetes`, unset (PRs off), `apps/,system/` |
 | `PROTECTED_NAMESPACES` | `kube-system,longhorn-system` |
 | `TASK_DEBUG` | `false`: `true` allows `ax ssh` into tasks |
+
+## Releases
+
+See [CHANGELOG.md](CHANGELOG.md). Add the version's section, then push a
+`vX.Y.Z` tag: the release workflow publishes `ghcr.io/dr00tb/axh:X.Y.Z` and a
+GitHub release with that section as its notes.
 
 ## Development
 

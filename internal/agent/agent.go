@@ -147,14 +147,10 @@ func (e *Env) call(method, endpoint string, body, out any) error {
 	return nil
 }
 
-func (e *Env) sentMarker() string { return filepath.Join(e.Workspace, ".agent", "sent") }
-
 func (e *Env) message(endpoint string, body map[string]any) error {
 	if err := e.call(http.MethodPost, endpoint, body, nil); err != nil {
 		return err
 	}
-	_ = os.MkdirAll(filepath.Dir(e.sentMarker()), 0o755)
-	_ = os.WriteFile(e.sentMarker(), nil, 0o644)
 	fmt.Println("sent")
 	return nil
 }
@@ -387,10 +383,17 @@ func sessionID() string {
 // the agent sent no message, its output or error is sent for it.
 func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	dir := filepath.Join(e.Workspace, ".agent")
-	_ = os.Remove(e.sentMarker())
+	if err := e.call(http.MethodPost, "turn-start", map[string]any{}, nil); err != nil {
+		fmt.Fprintln(os.Stderr, "turn-start:", err)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "claude", "-p", prompt, sessionFlag, session, "--dangerously-skip-permissions")
+	args := []string{"-p", prompt, sessionFlag, session, "--dangerously-skip-permissions"}
+	if cfgs := e.mcpConfigs(dir); len(cfgs) > 0 {
+		args = append(args, "--mcp-config")
+		args = append(args, cfgs...)
+	}
+	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Dir = e.Workspace
 	cmd.Env = append(os.Environ(), "PATH="+filepath.Join(e.Workspace, "bin")+":"+os.Getenv("PATH"))
 	var stdout bytes.Buffer
@@ -402,7 +405,10 @@ func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	}
 	runErr := cmd.Run()
 	appendFile(filepath.Join(dir, "transcript.log"), stdout.Bytes())
-	if _, err := os.Stat(e.sentMarker()); err == nil {
+	var turn struct {
+		Sent bool `json:"sent"`
+	}
+	if err := e.call(http.MethodGet, "turn", nil, &turn); err == nil && turn.Sent {
 		return
 	}
 	var text string
@@ -421,6 +427,30 @@ func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	if err := e.message("notify", map[string]any{"text": text}); err != nil {
 		fmt.Fprintln(os.Stderr, "fallback notify failed:", err)
 	}
+}
+
+// mcpConfigs returns the MCP config files for Claude Code: axh's own tools,
+// authenticated with this task's token (a Workspace's MCP servers cannot carry
+// per-task headers), and the Workspace's MCP servers, which AX writes to
+// AX_MCP_CONFIG_FILE.
+func (e *Env) mcpConfigs(dir string) []string {
+	var files []string
+	own, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
+		"axh": map[string]any{"type": "http", "url": e.URL + "/mcp", "headers": map[string]string{"X-Task-Token": e.Token}},
+	}})
+	f := filepath.Join(dir, "axh-mcp.json")
+	if err := os.WriteFile(f, own, 0o600); err == nil {
+		files = append(files, f)
+	}
+	if ws := os.Getenv("AX_MCP_CONFIG_FILE"); ws != "" {
+		var cfg struct {
+			Servers map[string]any `json:"mcpServers"`
+		}
+		if b, err := os.ReadFile(ws); err == nil && json.Unmarshal(b, &cfg) == nil && len(cfg.Servers) > 0 {
+			files = append(files, ws)
+		}
+	}
+	return files
 }
 
 func truncate(s string, n int) string {

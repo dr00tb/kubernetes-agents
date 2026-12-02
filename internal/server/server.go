@@ -1,6 +1,7 @@
 // Package server is axh's HTTP API. It has three audiences:
 //
-//   - sandboxes, under /task/, authenticated by their task token;
+//   - sandboxes, under /task/ and at /mcp (their tools over MCP),
+//     authenticated by their task token;
 //   - Alertmanager, at /alertmanager/<kind>;
 //   - the owner's CLI, under /api/, authenticated by the admin token.
 //
@@ -52,11 +53,19 @@ func (s *Server) Handler() http.Handler {
 	}))
 	mux.HandleFunc("POST /api/tasks", s.admin(s.createTask))
 
+	mux.Handle("/mcp", s.mcpHandler())
 	mux.HandleFunc("POST /task/notify", s.task(s.notify(false)))
 	mux.HandleFunc("POST /task/ask", s.task(s.notify(true)))
 	mux.HandleFunc("POST /task/propose", s.task(s.propose))
 	mux.HandleFunc("GET /task/inbox", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
 		reply(w, http.StatusOK, map[string]any{"messages": s.H.Inbox(name)})
+	}))
+	mux.HandleFunc("POST /task/turn-start", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
+		s.H.TurnStart(name)
+		reply(w, http.StatusOK, map[string]any{})
+	}))
+	mux.HandleFunc("GET /task/turn", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
+		reply(w, http.StatusOK, map[string]any{"sent": s.H.TurnSent(name)})
 	}))
 	mux.HandleFunc("POST /task/turn-done", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
 		reply(w, http.StatusOK, map[string]any{"continue": s.H.TurnDone(name)})
@@ -146,6 +155,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		Kind  string `json:"kind"`
 		Title string `json:"title"`
 		Goal  string `json:"goal"`
+		Repo  string `json:"repo"`
 	}
 	if err := decode(r, &req); err != nil {
 		fail(w, err)
@@ -154,7 +164,7 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.Title == "" {
 		req.Title = firstLine(req.Goal, 40)
 	}
-	name, err := s.H.Submit(r.Context(), harness.NewTask{Kind: req.Kind, Title: req.Title, Goal: req.Goal})
+	name, err := s.H.Submit(r.Context(), harness.NewTask{Kind: req.Kind, Title: req.Title, Goal: req.Goal, Repo: req.Repo})
 	if err != nil {
 		reply(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
@@ -208,7 +218,7 @@ func (s *Server) repo(w http.ResponseWriter, r *http.Request, name string) {
 		reply(w, http.StatusServiceUnavailable, map[string]string{"error": "repository access is not configured"})
 		return
 	}
-	sha, body, err := s.H.RepoTarball(r.Context())
+	sha, body, err := s.H.RepoTarball(r.Context(), name)
 	if err != nil {
 		fail(w, err)
 		return
@@ -247,6 +257,16 @@ func (s *statusRecorder) WriteHeader(code int) {
 	s.code = code
 	s.ResponseWriter.WriteHeader(code)
 }
+
+// Flush passes through, so streamed responses (MCP over SSE) reach the client.
+func (s *statusRecorder) Flush() {
+	if f, ok := s.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+// Unwrap lets http.ResponseController reach the underlying writer.
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 func logRequests(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

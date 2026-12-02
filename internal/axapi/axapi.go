@@ -5,6 +5,7 @@ package axapi
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	axclient "github.com/google/ax/client"
@@ -43,6 +44,26 @@ type Sandbox interface {
 	SuspendTask(ctx context.Context, name string) error
 	// DeleteTask deletes a task; one that does not exist is not an error.
 	DeleteTask(ctx context.Context, name string) error
+	// Tasks lists the tasks in the atespace.
+	Tasks(ctx context.Context) ([]TaskInfo, error)
+	// Workspaces lists the names of the workspaces in the atespace.
+	Workspaces(ctx context.Context) ([]string, error)
+	// DeleteWorkspace deletes a workspace; one that does not exist is not an error.
+	DeleteWorkspace(ctx context.Context, name string) error
+}
+
+// Task states as AX reports them, without the TASK_STATE_ prefix.
+const (
+	StateRunning   = "RUNNING"
+	StateSuspended = "SUSPENDED"
+	StateCrashed   = "CRASHED"
+)
+
+// TaskInfo is a task as AX sees it.
+type TaskInfo struct {
+	Name   string
+	State  string // RESUMING, RUNNING, SUSPENDING, SUSPENDED, CRASHED, ...
+	Labels map[string]string
 }
 
 // Client implements Sandbox against an ax-server.
@@ -164,6 +185,52 @@ func (c *Client) SuspendTask(ctx context.Context, name string) error {
 	ctx, cancel := context.WithTimeout(ctx, lifecycleTimeout)
 	defer cancel()
 	_, err := c.ax.SuspendTask(ctx, &ax.SuspendTaskRequest{Atespace: c.atespace, Name: name})
+	return err
+}
+
+func (c *Client) Tasks(ctx context.Context) ([]TaskInfo, error) {
+	var out []TaskInfo
+	token := ""
+	for {
+		res, err := c.ax.ListTasks(ctx, &ax.ListTasksRequest{Atespace: c.atespace, PageToken: token})
+		if err != nil {
+			return nil, err
+		}
+		for _, t := range res.GetTasks() {
+			out = append(out, TaskInfo{
+				Name:   t.GetMetadata().GetName(),
+				State:  strings.TrimPrefix(t.GetStatus().GetState().String(), "TASK_STATE_"),
+				Labels: t.GetMetadata().GetLabels(),
+			})
+		}
+		if token = res.GetNextPageToken(); token == "" {
+			return out, nil
+		}
+	}
+}
+
+func (c *Client) Workspaces(ctx context.Context) ([]string, error) {
+	var out []string
+	token := ""
+	for {
+		res, err := c.ax.ListWorkspaces(ctx, &ax.ListWorkspacesRequest{Atespace: c.atespace, PageToken: token})
+		if err != nil {
+			return nil, err
+		}
+		for _, w := range res.GetWorkspaces() {
+			out = append(out, w.GetMetadata().GetName())
+		}
+		if token = res.GetNextPageToken(); token == "" {
+			return out, nil
+		}
+	}
+}
+
+func (c *Client) DeleteWorkspace(ctx context.Context, name string) error {
+	_, err := c.ax.DeleteWorkspace(ctx, &ax.DeleteWorkspaceRequest{Atespace: c.atespace, Name: name})
+	if status.Code(err) == codes.NotFound {
+		return nil
+	}
 	return err
 }
 
