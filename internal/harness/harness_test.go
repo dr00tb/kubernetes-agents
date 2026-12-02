@@ -23,7 +23,7 @@ type fakeAX struct {
 	created []axapi.TaskSpec
 }
 
-func (f *fakeAX) log(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
+func (f *fakeAX) log(s string)                                       { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
 func (f *fakeAX) ApplyGateway(ctx context.Context, m []byte) error   { f.log("gateway"); return nil }
 func (f *fakeAX) ApplyWorkspace(ctx context.Context, m []byte) error { f.log("workspace"); return nil }
 func (f *fakeAX) CreateTask(ctx context.Context, s axapi.TaskSpec) error {

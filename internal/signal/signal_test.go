@@ -4,8 +4,8 @@ import "testing"
 
 func TestParseTimestamp(t *testing.T) {
 	for in, want := range map[string]int64{
-		`{"timestamp":"1796158081000"}`:  1796158081000,
-		`{"timestamp":1796158081000}`:    1796158081000,
+		`{"timestamp":"1796158081000"}`:   1796158081000,
+		`{"timestamp":1796158081000}`:     1796158081000,
 		`[{"timestamp":"1796158081000"}]`: 1796158081000,
 		`[]`:                              0,
 		`garbage`:                         0,
