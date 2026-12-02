@@ -7,17 +7,6 @@ import (
 
 func ptr(s string) *string { return &s }
 
-func TestStripAttribution(t *testing.T) {
-	in := "Raises the limit.\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)\n\nCo-Authored-By: Claude <noreply@anthropic.com>"
-	if got := StripAttribution(in); got != "Raises the limit." {
-		t.Fatalf("got %q", got)
-	}
-	keep := "Claude Code's cache was full."
-	if got := StripAttribution(keep); got != keep {
-		t.Fatalf("got %q", got)
-	}
-}
-
 func TestValidate(t *testing.T) {
 	base := strings.Repeat("a", 40)
 	prefixes := []string{"apps/", "system/"}

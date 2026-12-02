@@ -126,22 +126,13 @@ type PullRequest struct {
 
 var (
 	sha40 = regexp.MustCompile(`^[0-9a-f]{40}$`)
-	// Claude Code appends these to descriptions it writes; the owner does not want them
-	attribution = regexp.MustCompile(`(?im)^\s*(🤖\s*)?Generated with \[?Claude Code\]?.*$|^\s*Co-Authored-By: Claude.*$`)
-	blankRuns   = regexp.MustCompile(`\n{3,}`)
 )
 
-// StripAttribution removes "Generated with Claude Code" and Co-Authored-By: Claude lines.
-func StripAttribution(s string) string {
-	return strings.TrimSpace(blankRuns.ReplaceAllString(attribution.ReplaceAllString(s, ""), "\n\n"))
-}
-
-// Validate checks pr against the limits and the allowed path prefixes, and
-// strips attribution lines from its body. With no prefixes, any path outside
+// Validate checks pr against the limits and the allowed path prefixes. With no prefixes, any path outside
 // .github/ is allowed: workflows run with the repository's secrets.
 func Validate(pr *PullRequest, prefixes []string) error {
 	pr.Title = strings.TrimSpace(pr.Title)
-	pr.Body = StripAttribution(pr.Body)
+	pr.Body = strings.TrimSpace(pr.Body)
 	if pr.Title == "" || len(pr.Title) > 100 {
 		return errors.New("title is required and at most 100 characters")
 	}
