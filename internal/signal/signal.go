@@ -1,0 +1,145 @@
+// Package signal sends messages through the signal-cli REST API and reads
+// replies from the signal-cli daemon's JSON-RPC socket.
+package signal
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"time"
+)
+
+// Client talks to one signal-cli account on behalf of one owner.
+type Client struct {
+	URL     string // REST API, e.g. http://signal-cli:8080
+	RPCAddr string // daemon JSON-RPC socket relay, host:port
+	Bot     string // the account's ACI
+	Owner   string // the only sender whose messages are accepted
+	HTTP    *http.Client
+}
+
+// Send sends text to the owner. Signal renders **bold**, *italic*, `monospace`
+// and ~strikethrough~. It returns the message timestamp, which identifies the
+// message when the owner quotes it, or 0 if the response did not include one.
+func (c *Client) Send(ctx context.Context, text string) (int64, error) {
+	body, _ := json.Marshal(map[string]any{
+		"number": c.Bot, "recipients": []string{c.Owner}, "message": text, "text_mode": "styled",
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL+"/v2/send", bytes.NewReader(body))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	hc := c.HTTP
+	if hc == nil {
+		hc = &http.Client{Timeout: 30 * time.Second}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode/100 != 2 {
+		return 0, fmt.Errorf("signal send: HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(raw))
+	}
+	return parseTimestamp(raw), nil
+}
+
+// parseTimestamp reads the timestamp from a send response. The message is sent
+// whatever this returns: an unexpected shape must not look like a failed send,
+// or the caller would send it again.
+func parseTimestamp(raw []byte) int64 {
+	var one struct {
+		Timestamp json.Number `json:"timestamp"`
+	}
+	if err := json.Unmarshal(raw, &one); err != nil {
+		var many []struct {
+			Timestamp json.Number `json:"timestamp"`
+		}
+		if json.Unmarshal(raw, &many) != nil || len(many) == 0 {
+			slog.Warn("unexpected signal send response", "body", string(raw[:min(len(raw), 200)]))
+			return 0
+		}
+		one.Timestamp = many[0].Timestamp
+	}
+	ts, _ := one.Timestamp.Int64()
+	return ts
+}
+
+// Message is a text message from the owner.
+type Message struct {
+	Text   string
+	Quoted int64 // timestamp of the message it quotes, or 0
+}
+
+// Listen calls handle for every text message the owner sends, until ctx ends.
+// It reconnects when the connection drops.
+//
+// The daemon pushes one JSON-RPC notification per line to every connected
+// client. (The REST API's receive websocket does not forward them for an
+// account without a phone number, so this goes to the daemon directly.)
+func (c *Client) Listen(ctx context.Context, handle func(Message)) {
+	for ctx.Err() == nil {
+		err := c.listenOnce(ctx, handle)
+		slog.Warn("signal listener disconnected", "err", err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func (c *Client) listenOnce(ctx context.Context, handle func(Message)) error {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "tcp", c.RPCAddr)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	go func() { <-ctx.Done(); conn.Close() }()
+	slog.Info("listening for Signal messages", "addr", c.RPCAddr)
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 64*1024), 32<<20)
+	for sc.Scan() {
+		if m, ok := c.parse(sc.Bytes()); ok {
+			handle(m)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	return io.EOF
+}
+
+func (c *Client) parse(line []byte) (Message, bool) {
+	var frame struct {
+		Method string `json:"method"`
+		Params struct {
+			Account  string `json:"account"`
+			Envelope struct {
+				SourceUUID  string `json:"sourceUuid"`
+				DataMessage struct {
+					Message string `json:"message"`
+					Quote   struct {
+						ID int64 `json:"id"`
+					} `json:"quote"`
+				} `json:"dataMessage"`
+			} `json:"envelope"`
+		} `json:"params"`
+	}
+	if json.Unmarshal(line, &frame) != nil || frame.Method != "receive" || frame.Params.Account != c.Bot {
+		return Message{}, false
+	}
+	env := frame.Params.Envelope
+	if env.SourceUUID != c.Owner || env.DataMessage.Message == "" {
+		return Message{}, false
+	}
+	return Message{Text: env.DataMessage.Message, Quoted: env.DataMessage.Quote.ID}, true
+}

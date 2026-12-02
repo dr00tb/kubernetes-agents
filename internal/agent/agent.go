@@ -1,0 +1,440 @@
+// Package agent is `axh agent`: the commands an agent runs inside its sandbox
+// to talk to the harness, and the loop that runs the agent itself.
+package agent
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const usage = `usage: axh agent <command>
+
+  notify "<message>"                       message the owner; nothing to decide
+  ask "<message>"                          message the owner; needs an answer
+  propose-restart <ns> <kind>/<name> "<message>"
+                                           propose a restart the owner can approve
+  repo                                     fresh copy of main in /workspace/repo
+  pull-request "<title>" "<description>"   open or update this task's pull request
+  loop                                     run the agent (the task's command)
+`
+
+// Env holds what the harness passes to every task.
+type Env struct {
+	URL, Token, Owner, Workspace string
+	HTTP                         *http.Client
+}
+
+func envFromOS() *Env {
+	ws := os.Getenv("AXH_WORKSPACE")
+	if ws == "" {
+		ws = "/workspace"
+	}
+	return &Env{
+		URL:       os.Getenv("AXH_URL"),
+		Token:     os.Getenv("AXH_TASK_TOKEN"),
+		Owner:     os.Getenv("AXH_OWNER"),
+		Workspace: ws,
+		HTTP:      &http.Client{Timeout: 120 * time.Second},
+	}
+}
+
+// Main runs `axh agent <args>` and returns the exit code.
+func Main(args []string) int {
+	e := envFromOS()
+	if e.URL == "" || e.Token == "" {
+		fmt.Fprintln(os.Stderr, "AXH_URL and AXH_TASK_TOKEN must be set; axh agent runs inside a task")
+		return 2
+	}
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+	var err error
+	switch cmd, rest := args[0], args[1:]; cmd {
+	case "notify", "ask":
+		if len(rest) == 0 {
+			err = errUsage
+			break
+		}
+		err = e.message(cmd, map[string]any{"text": strings.Join(rest, " ")})
+	case "propose-restart":
+		if len(rest) < 3 {
+			err = errUsage
+			break
+		}
+		kind, name, ok := strings.Cut(rest[1], "/")
+		if !ok {
+			err = errUsage
+			break
+		}
+		err = e.message("propose", map[string]any{
+			"action": "restart", "namespace": rest[0], "kind": kind, "name": name, "text": strings.Join(rest[2:], " "),
+		})
+	case "repo":
+		err = e.repo()
+	case "pull-request":
+		if len(rest) < 2 {
+			err = errUsage
+			break
+		}
+		err = e.pullRequest(rest[0], strings.Join(rest[1:], " "))
+	case "loop":
+		err = e.loop(context.Background())
+	default:
+		err = errUsage
+	}
+	if errors.Is(err, errUsage) {
+		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+var errUsage = errors.New("usage")
+
+// call POSTs body (or GETs without one) to /task/<endpoint> and decodes the JSON reply into out.
+func (e *Env) call(method, endpoint string, body, out any) error {
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		r = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, e.URL+"/task/"+endpoint, r)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Task-Token", e.Token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		var msg struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(data, &msg) == nil && msg.Error != "" {
+			return fmt.Errorf("failed (HTTP %d): %s", resp.StatusCode, msg.Error)
+		}
+		return fmt.Errorf("failed (HTTP %d): %s", resp.StatusCode, bytes.TrimSpace(data))
+	}
+	if out != nil {
+		return json.Unmarshal(data, out)
+	}
+	return nil
+}
+
+func (e *Env) sentMarker() string { return filepath.Join(e.Workspace, ".agent", "sent") }
+
+func (e *Env) message(endpoint string, body map[string]any) error {
+	if err := e.call(http.MethodPost, endpoint, body, nil); err != nil {
+		return err
+	}
+	_ = os.MkdirAll(filepath.Dir(e.sentMarker()), 0o755)
+	_ = os.WriteFile(e.sentMarker(), nil, 0o644)
+	fmt.Println("sent")
+	return nil
+}
+
+// ------------------------------------------------------------------ repo
+
+func (e *Env) repoDir() string { return filepath.Join(e.Workspace, "repo") }
+
+func (e *Env) repo() error {
+	req, err := http.NewRequest(http.MethodGet, e.URL+"/task/repo", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Task-Token", e.Token)
+	resp, err := e.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
+		return fmt.Errorf("failed (HTTP %d): %s", resp.StatusCode, bytes.TrimSpace(b))
+	}
+	sha := resp.Header.Get("X-Base-Sha")
+	dir := e.repoDir()
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	if err := extract(resp.Body, dir); err != nil {
+		return fmt.Errorf("extracting: %w", err)
+	}
+	if err := git(dir, "init", "-q"); err != nil {
+		return err
+	}
+	if err := git(dir, "add", "-A"); err != nil {
+		return err
+	}
+	if err := git(dir, "-c", "user.name=axh", "-c", "user.email=axh@localhost", "commit", "-qm", "main "+sha); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".git", "axh-base"), []byte(sha), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("main at %s is in %s\n", sha, dir)
+	return nil
+}
+
+// extract unpacks a GitHub tarball into dir, dropping its top-level directory.
+func extract(r io.Reader, dir string) error {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return err
+	}
+	tr := tar.NewReader(gz)
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		_, rel, _ := strings.Cut(h.Name, "/")
+		if rel == "" {
+			continue
+		}
+		dst := filepath.Join(dir, rel)
+		if !strings.HasPrefix(dst, filepath.Clean(dir)+string(os.PathSeparator)) {
+			return fmt.Errorf("unsafe path in archive: %s", h.Name)
+		}
+		switch h.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(dst, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg:
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			f, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, os.FileMode(h.Mode)&0o755|0o644)
+			if err != nil {
+				return err
+			}
+			_, err = io.Copy(f, tr)
+			f.Close()
+			if err != nil {
+				return err
+			}
+		case tar.TypeSymlink:
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			if err := os.Symlink(h.Linkname, dst); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func git(dir string, args ...string) error {
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("git %s: %v: %s", args[0], err, bytes.TrimSpace(out))
+	}
+	return nil
+}
+
+func (e *Env) pullRequest(title, body string) error {
+	dir := e.repoDir()
+	base, err := os.ReadFile(filepath.Join(dir, ".git", "axh-base"))
+	if err != nil {
+		return errors.New("run `axh agent repo` first")
+	}
+	if err := git(dir, "add", "-A"); err != nil {
+		return err
+	}
+	cmd := exec.Command("git", "diff", "--cached", "--name-status", "--no-renames", "HEAD")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("git diff: %w", err)
+	}
+	files := map[string]*string{}
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		status, path, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		if status == "D" {
+			files[path] = nil
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(dir, path))
+		if err != nil {
+			return err
+		}
+		s := string(b)
+		files[path] = &s
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("no changes in %s", dir)
+	}
+	var res struct {
+		URL string `json:"url"`
+	}
+	err = e.call(http.MethodPost, "pull-request", map[string]any{
+		"title": title, "body": body, "base_sha": strings.TrimSpace(string(base)), "files": files,
+	}, &res)
+	if err != nil {
+		return err
+	}
+	fmt.Println(res.URL)
+	return nil
+}
+
+// ------------------------------------------------------------------ loop
+
+var uuidRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// loop is the task's command. It runs on every start of the sandbox,
+// including each resume after a suspend: the first run starts a Claude Code
+// session on the goal, later runs continue that session with the replies
+// that arrived, until there are none left.
+func (e *Env) loop(ctx context.Context) error {
+	dir := filepath.Join(e.Workspace, ".agent")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	sessionFile := filepath.Join(dir, "session")
+	if _, err := os.Stat(sessionFile); errors.Is(err, os.ErrNotExist) {
+		goal, err := os.ReadFile(os.Getenv("AX_GOAL_FILE"))
+		if err != nil {
+			return fmt.Errorf("reading the goal: %w", err)
+		}
+		id := sessionID()
+		if err := os.WriteFile(sessionFile, []byte(id), 0o644); err != nil {
+			return err
+		}
+		e.turn(ctx, string(goal), "--session-id", id)
+	}
+	id, err := os.ReadFile(sessionFile)
+	if err != nil {
+		return err
+	}
+	owner := e.Owner
+	if owner == "" {
+		owner = "the owner"
+	}
+	for {
+		var inbox struct {
+			Messages []string `json:"messages"`
+		}
+		if err := e.call(http.MethodGet, "inbox", nil, &inbox); err != nil {
+			return err
+		}
+		if len(inbox.Messages) > 0 {
+			e.turn(ctx, fmt.Sprintf("Reply from %s on Signal: %s", owner, strings.Join(inbox.Messages, "\n")), "--resume", strings.TrimSpace(string(id)))
+			continue
+		}
+		var done struct {
+			Continue bool `json:"continue"`
+		}
+		if err := e.call(http.MethodPost, "turn-done", nil, &done); err != nil {
+			return err
+		}
+		if !done.Continue {
+			return nil
+		}
+	}
+}
+
+// sessionID is AX's session id for the task when it is a UUID (Claude Code
+// requires one), otherwise a new one.
+func sessionID() string {
+	if f := os.Getenv("AX_SESSION_FILE"); f != "" {
+		if b, err := os.ReadFile(f); err == nil && uuidRE.MatchString(strings.TrimSpace(string(b))) {
+			return strings.TrimSpace(string(b))
+		}
+	}
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// turn runs one Claude Code turn. The owner must always hear something, so if
+// the agent sent no message, its output or error is sent for it.
+func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
+	dir := filepath.Join(e.Workspace, ".agent")
+	_ = os.Remove(e.sentMarker())
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "claude", "-p", prompt, sessionFlag, session, "--dangerously-skip-permissions")
+	cmd.Dir = e.Workspace
+	cmd.Env = append(os.Environ(), "PATH="+filepath.Join(e.Workspace, "bin")+":"+os.Getenv("PATH"))
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	errLog, _ := os.OpenFile(filepath.Join(dir, "errors.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if errLog != nil {
+		cmd.Stderr = errLog
+		defer errLog.Close()
+	}
+	runErr := cmd.Run()
+	appendFile(filepath.Join(dir, "transcript.log"), stdout.Bytes())
+	if _, err := os.Stat(e.sentMarker()); err == nil {
+		return
+	}
+	var text string
+	if runErr != nil {
+		tail, _ := os.ReadFile(filepath.Join(dir, "errors.log"))
+		if len(tail) > 250 {
+			tail = tail[len(tail)-250:]
+		}
+		text = fmt.Sprintf("**What** The agent stopped with an error (%v).\n**Why** %s", runErr, bytes.TrimSpace(tail))
+	} else {
+		text = truncate(strings.TrimSpace(stdout.String()), 440)
+	}
+	if text == "" {
+		text = "**What** The agent finished without a reply."
+	}
+	if err := e.message("notify", map[string]any{"text": text}); err != nil {
+		fmt.Fprintln(os.Stderr, "fallback notify failed:", err)
+	}
+}
+
+func truncate(s string, n int) string {
+	if r := []rune(s); len(r) > n {
+		return string(r[:n])
+	}
+	return s
+}
+
+func appendFile(path string, data []byte) {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(data)
+}

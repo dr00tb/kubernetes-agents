@@ -1,0 +1,335 @@
+package harness
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dr00tb/axh/internal/axapi"
+	"github.com/dr00tb/axh/internal/config"
+	"github.com/dr00tb/axh/internal/kube"
+	"github.com/dr00tb/axh/internal/signal"
+	"github.com/dr00tb/axh/internal/store"
+)
+
+type fakeAX struct {
+	mu      sync.Mutex
+	calls   []string
+	created []axapi.TaskSpec
+}
+
+func (f *fakeAX) log(s string) { f.mu.Lock(); f.calls = append(f.calls, s); f.mu.Unlock() }
+func (f *fakeAX) ApplyGateway(ctx context.Context, m []byte) error   { f.log("gateway"); return nil }
+func (f *fakeAX) ApplyWorkspace(ctx context.Context, m []byte) error { f.log("workspace"); return nil }
+func (f *fakeAX) CreateTask(ctx context.Context, s axapi.TaskSpec) error {
+	f.mu.Lock()
+	f.created = append(f.created, s)
+	f.mu.Unlock()
+	f.log("create " + s.Name)
+	return nil
+}
+func (f *fakeAX) ResumeTask(ctx context.Context, n string) error  { f.log("resume " + n); return nil }
+func (f *fakeAX) SuspendTask(ctx context.Context, n string) error { f.log("suspend " + n); return nil }
+func (f *fakeAX) DeleteTask(ctx context.Context, n string) error  { f.log("delete " + n); return nil }
+
+type fakeSignal struct {
+	mu   sync.Mutex
+	sent []string
+	ts   int64
+}
+
+func (f *fakeSignal) Send(ctx context.Context, text string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, text)
+	f.ts++
+	return 1000 + f.ts, nil
+}
+
+func (f *fakeSignal) last() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.sent) == 0 {
+		return ""
+	}
+	return f.sent[len(f.sent)-1]
+}
+
+type fakeActor struct{ ran []kube.Action }
+
+func (f *fakeActor) Run(ctx context.Context, a kube.Action) (string, error) {
+	f.ran = append(f.ran, a)
+	return "deleted 1 pod(s): web-1", nil
+}
+
+type env struct {
+	h     *Harness
+	ax    *fakeAX
+	sig   *fakeSignal
+	actor *fakeActor
+	db    string
+	cfg   *config.Config
+	kinds map[string]*Kind
+}
+
+func testKinds(t *testing.T) map[string]*Kind {
+	dir := filepath.Join(t.TempDir(), "oncall")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"kind.yaml":      "gateway: oncall-agent\nagent: on-call agent\nbranchPrefix: oncall/\ncommand: [/workspace/bin/axh, agent, loop]\nenv:\n  FOO: bar\n",
+		"workspace.yaml": "metadata:\n  name: WORKSPACE_NAME\n# AXH_URL/bin/axh?v=AXH_VERSION\n",
+		"gateway.yaml":   "metadata:\n  name: oncall-agent\n",
+	}
+	for n, c := range files {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte(c), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	kinds, err := LoadKinds(filepath.Dir(dir))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return kinds
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	e := &env{
+		ax: &fakeAX{}, sig: &fakeSignal{}, actor: &fakeActor{},
+		db: filepath.Join(t.TempDir(), "axh.db"),
+		cfg: &config.Config{
+			SelfURL: "http://axh:8080", Version: "test", MaxRunning: 1, MaxTasksPerHour: 6,
+			DoneTTL: 48 * time.Hour, AwaitingTTL: 168 * time.Hour, Reinvestigate: 168 * time.Hour,
+			MaxMessageChars: 450, OwnerName: "Adam",
+			ProtectedNamespace: map[string]bool{"kube-system": true},
+		},
+		kinds: testKinds(t),
+	}
+	e.reopen(t)
+	return e
+}
+
+// reopen simulates a restart: a new harness on the same database.
+func (e *env) reopen(t *testing.T) {
+	t.Helper()
+	st, err := store.Open(e.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	h, err := New(e.cfg, e.ax, st, e.sig, e.actor, nil, e.kinds)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.h = h
+}
+
+func (e *env) state(name string) Task {
+	e.h.mu.Lock()
+	defer e.h.mu.Unlock()
+	return *e.h.tasks[name]
+}
+
+var ctx = context.Background()
+
+func submit(t *testing.T, h *Harness, source string) string {
+	t.Helper()
+	name, err := h.Submit(ctx, NewTask{Kind: "oncall", Title: "ShopWebUnavailable", Goal: "web is down", Source: source})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+func TestDedupAndResolveSurviveRestart(t *testing.T) {
+	e := newEnv(t)
+	name := submit(t, e.h, "alert-abc")
+	if _, err := e.h.Submit(ctx, NewTask{Kind: "oncall", Title: "x", Goal: "g", Source: "alert-abc"}); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("second submit for an active source: got %v, want ErrSkipped", err)
+	}
+	// finish the task, then restart: still within the reinvestigate window
+	e.h.update(name, func(t *Task) { t.State = Done })
+	e.reopen(t)
+	if _, err := e.h.Submit(ctx, NewTask{Kind: "oncall", Title: "x", Goal: "g", Source: "alert-abc"}); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("submit within the reinvestigate window after restart: got %v, want ErrSkipped", err)
+	}
+	// the alert resolves, the harness restarts, and the alert fires again:
+	// it must be investigated (the receiver's 0.4.1 bug)
+	e.h.SourceResolved(ctx, "alert-abc")
+	e.reopen(t)
+	if _, err := e.h.Submit(ctx, NewTask{Kind: "oncall", Title: "x", Goal: "g", Source: "alert-abc"}); err != nil {
+		t.Fatalf("submit after resolve and restart: %v", err)
+	}
+}
+
+func TestRateLimit(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.MaxTasksPerHour = 2
+	submit(t, e.h, "a")
+	submit(t, e.h, "b")
+	if _, err := e.h.Submit(ctx, NewTask{Kind: "oncall", Title: "c", Goal: "g", Source: "c"}); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("got %v, want ErrSkipped", err)
+	}
+	e.h.now = func() time.Time { return time.Now().Add(61 * time.Minute) }
+	if _, err := e.h.Submit(ctx, NewTask{Kind: "oncall", Title: "c", Goal: "g", Source: "c"}); err != nil {
+		t.Fatalf("after an hour: %v", err)
+	}
+}
+
+func TestLifecycle(t *testing.T) {
+	e := newEnv(t)
+	a := submit(t, e.h, "a")
+	b := submit(t, e.h, "b")
+	if err := e.h.step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// MaxRunning is 1: only the older task starts
+	if got := e.state(a).State; got != Running {
+		t.Fatalf("a: %s, want running", got)
+	}
+	if got := e.state(b).State; got != Pending {
+		t.Fatalf("b: %s, want pending", got)
+	}
+	spec := e.ax.created[0]
+	if spec.Env["FOO"] != "bar" || spec.Env["AXH_TASK_TOKEN"] == "" || spec.Labels["axh-source"] != "a" || spec.Gateway != "oncall-agent" {
+		t.Fatalf("task spec: %+v", spec)
+	}
+	if !strings.HasPrefix(spec.Workspace, "oncall-") {
+		t.Fatalf("workspace %q", spec.Workspace)
+	}
+
+	// the agent asks a question and ends its turn: suspended, awaiting a reply
+	if err := e.h.Notify(ctx, a, "**What** x\n**Choose** 1) a 2) b", true); err != nil {
+		t.Fatal(err)
+	}
+	if e.h.TurnDone(a) {
+		t.Fatal("turn-done with an empty inbox should not continue")
+	}
+	if err := e.h.step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.state(a); got.State != Awaiting || got.WantSuspend {
+		t.Fatalf("a after turn-done: %+v", got)
+	}
+	// the slot is free, so b starts
+	if got := e.state(b).State; got != Running {
+		t.Fatalf("b: %s, want running", got)
+	}
+
+	// a reply (not quoting) goes to the task that asked; it resumes once a slot is free
+	e.h.OnMessage(ctx, signal.Message{Text: "2"})
+	if got := e.state(a).State; got != Resuming {
+		t.Fatalf("a after reply: %s", got)
+	}
+	e.h.TurnDone(b)
+	_ = e.h.step(ctx) // suspends b, frees the slot
+	_ = e.h.step(ctx) // resumes a
+	if got := e.state(a).State; got != Running {
+		t.Fatalf("a: %s, want running", got)
+	}
+	if msgs := e.h.Inbox(a); len(msgs) != 1 || msgs[0] != "2" {
+		t.Fatalf("inbox: %q", msgs)
+	}
+}
+
+func TestQuotedReplyAndApproval(t *testing.T) {
+	e := newEnv(t)
+	a := submit(t, e.h, "a")
+	b := submit(t, e.h, "b")
+	e.cfg.MaxRunning = 2
+	_ = e.h.step(ctx)
+
+	act := kube.Action{Type: "restart", Kind: "Deployment", Namespace: "shop", Name: "api"}
+	if err := e.h.Propose(ctx, a, act, "**What** api uses an old token"); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(e.sig.last(), "**Proposed** restart deployment `shop/api`") {
+		t.Fatalf("proposal message: %q", e.sig.last())
+	}
+	quoted := e.state(a).Sent[0]
+	// b asked more recently, but the reply quotes a's message
+	_ = e.h.Notify(ctx, b, "**Choose** 1) x", true)
+	e.h.OnMessage(ctx, signal.Message{Text: "yes", Quoted: quoted})
+	if len(e.actor.ran) != 1 || e.actor.ran[0].Name != "api" {
+		t.Fatalf("approved action not run: %+v", e.actor.ran)
+	}
+	inbox := e.h.Inbox(a)
+	if len(inbox) != 1 || !strings.Contains(inbox[0], "Adam approved your proposal") {
+		t.Fatalf("inbox: %q", inbox)
+	}
+
+	// a refusal runs nothing
+	_ = e.h.Propose(ctx, a, act, "**What** again")
+	e.h.OnMessage(ctx, signal.Message{Text: "no, check the cache first", Quoted: e.state(a).Sent[1]})
+	if len(e.actor.ran) != 1 {
+		t.Fatal("a refused proposal was run")
+	}
+	if inbox := e.h.Inbox(a); !strings.Contains(inbox[0], "did not approve") {
+		t.Fatalf("inbox: %q", inbox)
+	}
+}
+
+func TestProposeValidation(t *testing.T) {
+	e := newEnv(t)
+	a := submit(t, e.h, "a")
+	var ue *UserError
+	err := e.h.Propose(ctx, a, kube.Action{Type: "restart", Kind: "deployment", Namespace: "kube-system", Name: "coredns"}, "x")
+	if !errors.As(err, &ue) {
+		t.Fatalf("protected namespace: got %v", err)
+	}
+	if err := e.h.Notify(ctx, a, strings.Repeat("x", 451), false); !errors.As(err, &ue) {
+		t.Fatalf("long message: got %v", err)
+	}
+}
+
+func TestNoTaskWaiting(t *testing.T) {
+	e := newEnv(t)
+	e.h.OnMessage(ctx, signal.Message{Text: "hello"})
+	if !strings.Contains(e.sig.last(), "No agent task is waiting") {
+		t.Fatalf("got %q", e.sig.last())
+	}
+}
+
+func TestResolvedWhileAwaiting(t *testing.T) {
+	e := newEnv(t)
+	a := submit(t, e.h, "a")
+	_ = e.h.step(ctx)
+	_ = e.h.Notify(ctx, a, "**Choose** 1) x", true)
+	e.h.TurnDone(a)
+	_ = e.h.step(ctx)
+	e.h.SourceResolved(ctx, "a")
+	if !strings.Contains(e.sig.last(), "**Resolved**") {
+		t.Fatalf("got %q", e.sig.last())
+	}
+	_ = e.h.step(ctx)
+	if _, ok := e.h.tasks[a]; ok {
+		t.Fatal("task should be deleted")
+	}
+}
+
+func TestSpaced(t *testing.T) {
+	got := spaced("**What** a\n**Why** b\n\n\n**Fix** c")
+	want := "**What** a\n\n**Why** b\n\n**Fix** c"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestWorkspaceName(t *testing.T) {
+	k := testKinds(t)["oncall"]
+	n1, m1 := k.workspace("http://axh:8080", "1")
+	n2, _ := k.workspace("http://axh:8080", "2")
+	if n1 == n2 {
+		t.Fatal("a new version must give a new workspace")
+	}
+	if !strings.Contains(string(m1), "name: "+n1) || !strings.Contains(string(m1), "http://axh:8080/bin/axh?v=1") {
+		t.Fatalf("manifest: %s", m1)
+	}
+}
