@@ -12,6 +12,12 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+### Removed
+
+- axh no longer strips "Generated with Claude Code" and Co-Authored-By lines
+  from pull request descriptions. Turn attribution off in the agent's own
+  settings instead (Claude Code: `attribution` in `settings.json`).
+
 ## [0.2.0] - 2026-12-02
 
 ### Added
