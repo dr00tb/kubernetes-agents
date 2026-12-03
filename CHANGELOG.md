@@ -1,20 +1,103 @@
 # Changelog
 
-All notable changes to axh. The format follows
+All notable changes to asre, which was called axh up to 0.2.0. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/); while it is 0.x, a minor release
 may change configuration or the agent interface, and says how under
 **Changed**.
 
 Releases are cut by pushing a `vX.Y.Z` tag. The release workflow publishes
-`ghcr.io/dr00tb/axh:X.Y.Z` and a GitHub release whose notes are that
+`ghcr.io/dr00tb/asre:X.Y.Z` and a GitHub release whose notes are that
 version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-03
+
+axh is now **asre**: an SRE agent rather than a general agent harness. The
+task API is the same; every name changed.
+
+### Added
+
+- **Cancelling a task.** `asre cancel <task>` (`DELETE /api/tasks/{name}`),
+  or the reply `cancel` on Signal quoting one of the task's messages; without
+  a quote it cancels the task that asked last, or the only task there is. The
+  sandbox is deleted whatever it was doing. A cancelled alert stays handled:
+  it is not investigated again until it resolves and fires anew.
+
+### Changed
+
+- **No more kinds.** asre runs one agent. To upgrade:
+  - `CONFIG_DIR` holds the files itself instead of a directory per kind, and
+    `kind.yaml` is `agent.yaml`, where `agent:` is now `name:`;
+  - Alertmanager posts to `/alertmanager`; `/alertmanager/{kind}` is gone;
+  - `asre run` has no `-kind`, and the API no `kind` field;
+  - `GITHUB_REPO` and `PR_PATH_PREFIXES` are gone: `repos` and `prPaths` in
+    `agent.yaml` are the only place for them. Without `repos`, tasks have no
+    repository; without `prPaths`, pull requests may touch anything outside
+    `.github/`;
+  - workspaces are named `asre-<hash>` and tasks started by `asre run`
+    `task-<title>-<id>`. Workspaces named after a kind, and the Gateways of
+    kinds you no longer configure, stay in AX until you delete them;
+  - `/healthz` and `/status` report `workspace` instead of `workspaces`.
+- **Renamed to asre.** To upgrade:
+  - the image is `ghcr.io/dr00tb/asre` and the binary `asre`;
+  - `AXH_ADMIN_TOKEN` and `AXH_SERVER` are `ASRE_ADMIN_TOKEN` and
+    `ASRE_SERVER`;
+  - the defaults of `SELF_URL` and `DB_PATH` are
+    `http://asre.asre.svc.cluster.local:8080` and `/state/asre.db`: set
+    `DB_PATH=/state/axh.db` or rename the file to keep the tasks and the
+    record of handled alerts;
+  - in each `workspace.yaml` the placeholders are `ASRE_URL` and
+    `ASRE_VERSION`, and the binary is served at `/bin/asre`; the agent's
+    command is `[/workspace/bin/asre, agent, loop]`;
+  - tasks get `ASRE_URL`, `ASRE_TASK_TOKEN`, `ASRE_OWNER` and `ASRE_REPO`,
+    so update prompts such as `AGENTS.md` that mention `axh agent` or the
+    `AXH_` variables. The MCP server is named `asre`.
+
+  Tasks started by axh keep working through the upgrade (the task API did not
+  change), but AX tasks labelled `axh-kind` that asre does not track are no
+  longer cleaned up: the label is `asre-task`.
+- An approval must be an approval and nothing else: `yes`, `ok, go ahead`,
+  `👍`. Before, any reply that began with such a word ran the proposed
+  action, so "ok but wait until tonight" or "go away" restarted the workload.
+  A reply with more in it now reaches the agent as not approved.
+- `GET /status` needs the admin token, like `/api`: it shows the agent's
+  messages, and every sandbox can reach asre.
+- `POST /api/tasks` answers 429 when the hourly limit is reached.
+- `MAX_RUNNING`, `MAX_TASKS_PER_HOUR` and `MAX_MESSAGE_CHARS` must be at
+  least 1, and `TASK_DEBUG` a boolean; asre refuses to start otherwise.
+
+- The workspace is prepared when asre starts, in the background, instead of
+  when the first task arrives: that task no longer waits minutes for a
+  snapshot to build, and a build no longer stalls every other task. If the
+  workspace cannot be prepared the owner is told once, and asre keeps trying.
+- A new task or a reply is acted on at once rather than at the next
+  five-second tick.
+- The lifecycle calls of one round run side by side, so a burst of alerts
+  starts together and a slow start does not delay suspending a finished task.
+- SQLite runs with `synchronous=NORMAL`: saving a task no longer waits for an
+  fsync.
+
+### Fixed
+
+- `👍` never approved a proposal.
+- A task whose alert resolved while it waited could be deleted before the
+  owner was told, losing the "Resolved" message.
+- `asre agent pull-request` failed on paths with non-ASCII characters, and
+  silently corrupted binary files; binary files are now refused.
+- The message sent for an agent that ended its turn without one was refused
+  when `MAX_MESSAGE_CHARS` was below 440; asre now shortens it to fit.
+- On shutdown the worker could write to a database that was already closed,
+  and in-flight requests were cut off.
+- Each reconnect to signal-cli leaked a goroutine.
+- Sources that never resolved were remembered forever.
+
 ### Removed
 
-- axh no longer strips "Generated with Claude Code" and Co-Authored-By lines
+- The `ONCALL_AGENT_GITHUB_TOKEN` environment variable, a fallback from the
+  Python receiver. Set `GITHUB_TOKEN`.
+- asre no longer strips "Generated with Claude Code" and Co-Authored-By lines
   from pull request descriptions. Turn attribution off in the agent's own
   settings instead (Claude Code: `attribution` in `settings.json`).
 
@@ -78,6 +161,7 @@ version's section below, so add one before tagging.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/axh/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/dr00tb/axh/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/dr00tb/axh/releases/tag/v0.1.0
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/dr00tb/asre/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/dr00tb/asre/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/dr00tb/asre/releases/tag/v0.1.0

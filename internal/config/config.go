@@ -1,7 +1,8 @@
-// Package config reads axh's settings from the environment.
+// Package config reads asre's settings from the environment.
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -9,14 +10,14 @@ import (
 	"time"
 )
 
-// Config is everything `axh serve` needs. Secrets come from the environment
+// Config is everything `asre serve` needs. Secrets come from the environment
 // too, so they can be mounted from Kubernetes Secrets.
 type Config struct {
 	Listen    string
 	AXServer  string // ax-server address, e.g. http://ax-server.ax-system.svc.cluster.local:8080
 	Atespace  string
 	SelfURL   string // how sandboxes reach this server
-	ConfigDir string // one directory per task kind
+	ConfigDir string // agent.yaml, workspace.yaml and the Gateways
 	DBPath    string
 	Version   string
 
@@ -36,10 +37,8 @@ type Config struct {
 	SignalBot     string
 	SignalMe      string
 
-	GitHubRepo         string
 	GitHubToken        string
 	GitHubAPI          string
-	PRPathPrefixes     []string
 	ProtectedNamespace map[string]bool
 	KubeAPI            string
 }
@@ -50,21 +49,18 @@ func FromEnv(version string) (*Config, error) {
 		Listen:             env("LISTEN", ":8080"),
 		AXServer:           env("AX_SERVER", "http://ax-server.ax-system.svc.cluster.local:8080"),
 		Atespace:           env("ATESPACE", "ax-agents"),
-		SelfURL:            env("SELF_URL", "http://axh.axh.svc.cluster.local:8080"),
+		SelfURL:            env("SELF_URL", "http://asre.asre.svc.cluster.local:8080"),
 		ConfigDir:          env("CONFIG_DIR", "/config"),
-		DBPath:             env("DB_PATH", "/state/axh.db"),
+		DBPath:             env("DB_PATH", "/state/asre.db"),
 		Version:            version,
-		TaskDebug:          env("TASK_DEBUG", "false") == "true",
 		OwnerName:          env("OWNER_NAME", "the owner"),
-		AdminToken:         os.Getenv("AXH_ADMIN_TOKEN"),
+		AdminToken:         os.Getenv("ASRE_ADMIN_TOKEN"),
 		SignalURL:          env("SIGNAL_URL", "http://signal-cli.signal-cli.svc.cluster.local:8080"),
 		SignalRPCAddr:      env("SIGNAL_RPC_ADDR", "signal-cli.signal-cli.svc.cluster.local:6002"),
 		SignalBot:          os.Getenv("SIGNAL_BOT_ACI"),
 		SignalMe:           os.Getenv("SIGNAL_ME_ACI"),
-		GitHubRepo:         env("GITHUB_REPO", "dr00tb/kubernetes"),
-		GitHubToken:        firstEnv("GITHUB_TOKEN", "ONCALL_AGENT_GITHUB_TOKEN"),
+		GitHubToken:        os.Getenv("GITHUB_TOKEN"),
 		GitHubAPI:          env("GITHUB_API", "https://api.github.com"),
-		PRPathPrefixes:     split(env("PR_PATH_PREFIXES", "apps/,system/")),
 		KubeAPI:            env("KUBE_API", "https://kubernetes.default.svc"),
 		ProtectedNamespace: map[string]bool{},
 	}
@@ -72,6 +68,9 @@ func FromEnv(version string) (*Config, error) {
 		c.ProtectedNamespace[ns] = true
 	}
 	var err error
+	if c.TaskDebug, err = strconv.ParseBool(env("TASK_DEBUG", "false")); err != nil {
+		return nil, fmt.Errorf("TASK_DEBUG: %w", err)
+	}
 	ints := []struct {
 		dst *int
 		key string
@@ -84,6 +83,10 @@ func FromEnv(version string) (*Config, error) {
 	for _, i := range ints {
 		if *i.dst, err = strconv.Atoi(env(i.key, strconv.Itoa(i.def))); err != nil {
 			return nil, fmt.Errorf("%s: %w", i.key, err)
+		}
+		// zero would quietly stop every task from starting or every message from being sent
+		if *i.dst < 1 {
+			return nil, fmt.Errorf("%s must be at least 1", i.key)
 		}
 	}
 	durs := []struct {
@@ -102,7 +105,7 @@ func FromEnv(version string) (*Config, error) {
 		}
 	}
 	if c.SignalBot == "" || c.SignalMe == "" {
-		return nil, fmt.Errorf("SIGNAL_BOT_ACI and SIGNAL_ME_ACI are required")
+		return nil, errors.New("SIGNAL_BOT_ACI and SIGNAL_ME_ACI are required")
 	}
 	return c, nil
 }
@@ -112,15 +115,6 @@ func env(key, def string) string {
 		return v
 	}
 	return def
-}
-
-func firstEnv(keys ...string) string {
-	for _, k := range keys {
-		if v := os.Getenv(k); v != "" {
-			return v
-		}
-	}
-	return ""
 }
 
 func split(s string) []string {

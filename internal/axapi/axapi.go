@@ -21,7 +21,7 @@ import (
 // builds and pre-warms its snapshot, which takes minutes.
 const lifecycleTimeout = 15 * time.Minute
 
-// TaskSpec is what the harness needs to start a task.
+// TaskSpec is what asre needs to start a task.
 type TaskSpec struct {
 	Name      string
 	Workspace string
@@ -33,7 +33,7 @@ type TaskSpec struct {
 	Debug     bool
 }
 
-// Sandbox is the part of AX the harness uses.
+// Sandbox is the part of AX asre uses.
 type Sandbox interface {
 	ApplyGateway(ctx context.Context, manifest []byte) error
 	// ApplyWorkspace creates the workspace unless it exists, and returns once it is ready.
@@ -92,7 +92,7 @@ func (c *Client) meta(m **ax.ObjectMeta) error {
 		(*m).Atespace = c.atespace
 	}
 	if (*m).Atespace != c.atespace {
-		return fmt.Errorf("manifest is for atespace %q, axh manages %q", (*m).Atespace, c.atespace)
+		return fmt.Errorf("manifest is for atespace %q, asre manages %q", (*m).Atespace, c.atespace)
 	}
 	return nil
 }

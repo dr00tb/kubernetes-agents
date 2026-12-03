@@ -1,4 +1,4 @@
-module github.com/dr00tb/axh
+module github.com/dr00tb/asre
 
 go 1.27.4
 

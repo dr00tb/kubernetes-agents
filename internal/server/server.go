@@ -1,12 +1,12 @@
-// Package server is axh's HTTP API. It has three audiences:
+// Package server is asre's HTTP API. It has three audiences:
 //
+//   - Alertmanager, at /alertmanager;
 //   - sandboxes, under /task/ and at /mcp (their tools over MCP),
 //     authenticated by their task token;
-//   - Alertmanager, at /alertmanager/<kind>;
 //   - the owner's CLI, under /api/, authenticated by the admin token.
 //
-// It also serves its own binary at /bin/axh, which workspaces download to run
-// `axh agent` inside the sandbox.
+// It also serves its own binary at /bin/asre, which workspaces download to run
+// `asre agent` inside the sandbox.
 package server
 
 import (
@@ -21,37 +21,41 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dr00tb/axh/internal/alerts"
-	"github.com/dr00tb/axh/internal/github"
-	"github.com/dr00tb/axh/internal/harness"
-	"github.com/dr00tb/axh/internal/kube"
+	"github.com/dr00tb/asre/internal/alerts"
+	"github.com/dr00tb/asre/internal/github"
+	"github.com/dr00tb/asre/internal/harness"
+	"github.com/dr00tb/asre/internal/kube"
 )
 
 type Server struct {
 	H          *harness.Harness
 	AdminToken string
 	Version    string
-	// AlertKind is the kind /alertmanager (without a kind) starts, for
-	// Alertmanager configs written for the old receiver.
-	AlertKind string
 }
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, http.StatusOK, map[string]any{"version": s.Version, "workspaces": s.H.Workspaces()})
+		reply(w, http.StatusOK, map[string]any{"version": s.Version, "workspace": s.H.Workspace()})
 	})
-	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, http.StatusOK, map[string]any{"workspaces": s.H.Workspaces(), "tasks": s.H.Tasks()})
-	})
-	mux.HandleFunc("GET /bin/axh", s.binary)
+	// behind the token: it shows what the agent told the owner, and sandboxes can reach this server
+	mux.HandleFunc("GET /status", s.admin(func(w http.ResponseWriter, r *http.Request) {
+		reply(w, http.StatusOK, map[string]any{"workspace": s.H.Workspace(), "tasks": s.H.Tasks()})
+	}))
+	mux.HandleFunc("GET /bin/asre", s.binary)
 	mux.HandleFunc("POST /alertmanager", s.alertmanager)
-	mux.HandleFunc("POST /alertmanager/{kind}", s.alertmanager)
 
 	mux.HandleFunc("GET /api/tasks", s.admin(func(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusOK, s.H.Tasks())
 	}))
 	mux.HandleFunc("POST /api/tasks", s.admin(s.createTask))
+	mux.HandleFunc("DELETE /api/tasks/{name}", s.admin(func(w http.ResponseWriter, r *http.Request) {
+		if err := s.H.Cancel(r.PathValue("name")); err != nil {
+			reply(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+			return
+		}
+		reply(w, http.StatusOK, map[string]string{"name": r.PathValue("name")})
+	}))
 
 	mux.Handle("/mcp", s.mcpHandler())
 	mux.HandleFunc("POST /task/notify", s.task(s.notify(false)))
@@ -131,28 +135,23 @@ func (s *Server) binary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("X-Axh-Version", s.Version)
+	w.Header().Set("X-Asre-Version", s.Version)
 	http.ServeFile(w, r, exe)
 }
 
 func (s *Server) alertmanager(w http.ResponseWriter, r *http.Request) {
-	kind := r.PathValue("kind")
-	if kind == "" {
-		kind = s.AlertKind
-	}
 	var p alerts.Payload
 	if err := decode(r, &p); err != nil {
 		fail(w, err)
 		return
 	}
-	// Alertmanager retries on failure; the harness deduplicates, so always accept
-	alerts.Handle(context.WithoutCancel(r.Context()), s.H, kind, p)
+	// Alertmanager retries on failure and asre deduplicates, so always accept
+	alerts.Handle(context.WithoutCancel(r.Context()), s.H, p)
 	reply(w, http.StatusOK, map[string]any{})
 }
 
 func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Kind  string `json:"kind"`
 		Title string `json:"title"`
 		Goal  string `json:"goal"`
 		Repo  string `json:"repo"`
@@ -164,8 +163,12 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 	if req.Title == "" {
 		req.Title = firstLine(req.Goal, 40)
 	}
-	name, err := s.H.Submit(r.Context(), harness.NewTask{Kind: req.Kind, Title: req.Title, Goal: req.Goal, Repo: req.Repo})
-	if err != nil {
+	name, err := s.H.Submit(r.Context(), harness.NewTask{Title: req.Title, Goal: req.Goal, Repo: req.Repo})
+	switch {
+	case errors.Is(err, harness.ErrSkipped):
+		reply(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+		return
+	case err != nil:
 		reply(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
@@ -184,12 +187,21 @@ func (s *Server) notify(ask bool) func(http.ResponseWriter, *http.Request, strin
 	return func(w http.ResponseWriter, r *http.Request, name string) {
 		var req struct {
 			Text string `json:"text"`
+			// Fallback marks what the agent loop sends for an agent that sent
+			// nothing: it is shortened to fit instead of refused.
+			Fallback bool `json:"fallback"`
 		}
 		if err := decode(r, &req); err != nil {
 			fail(w, err)
 			return
 		}
-		if err := s.H.Notify(r.Context(), name, strings.TrimSpace(req.Text), ask); err != nil {
+		var err error
+		if req.Fallback && !ask {
+			err = s.H.Report(r.Context(), name, req.Text)
+		} else {
+			err = s.H.Notify(r.Context(), name, req.Text, ask)
+		}
+		if err != nil {
 			fail(w, err)
 			return
 		}
@@ -206,7 +218,7 @@ func (s *Server) propose(w http.ResponseWriter, r *http.Request, name string) {
 		fail(w, err)
 		return
 	}
-	if err := s.H.Propose(r.Context(), name, req.Action, strings.TrimSpace(req.Text)); err != nil {
+	if err := s.H.Propose(r.Context(), name, req.Action, req.Text); err != nil {
 		fail(w, err)
 		return
 	}

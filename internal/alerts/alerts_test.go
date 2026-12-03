@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dr00tb/axh/internal/harness"
+	"github.com/dr00tb/asre/internal/harness"
 )
 
 func TestTaskName(t *testing.T) {
@@ -46,12 +46,12 @@ func (r *rec) SourceResolved(ctx context.Context, s string) { r.resolved = appen
 
 func TestHandle(t *testing.T) {
 	r := &rec{}
-	Handle(context.Background(), r, "oncall", Payload{Alerts: []Alert{
+	Handle(context.Background(), r, Payload{Alerts: []Alert{
 		{Status: "firing", Labels: map[string]string{"alertname": "A"}, Fingerprint: "f1"},
 		{Status: "resolved", Labels: map[string]string{"alertname": "B"}, Fingerprint: "f2"},
 		{Status: "firing", Labels: map[string]string{"alertname": "C"}},
 	}})
-	if len(r.submitted) != 1 || r.submitted[0].Source != "alert-f1" || r.submitted[0].Title != "A" || r.submitted[0].Kind != "oncall" {
+	if len(r.submitted) != 1 || r.submitted[0].Source != "alert-f1" || r.submitted[0].Title != "A" {
 		t.Fatalf("submitted: %+v", r.submitted)
 	}
 	if len(r.resolved) != 1 || r.resolved[0] != "alert-f2" {

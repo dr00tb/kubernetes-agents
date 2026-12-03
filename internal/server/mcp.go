@@ -4,7 +4,7 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/dr00tb/axh/internal/kube"
+	"github.com/dr00tb/asre/internal/kube"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -39,7 +39,7 @@ type sentOut struct {
 }
 
 func (s *Server) mcpServer(task string) *mcp.Server {
-	srv := mcp.NewServer(&mcp.Implementation{Name: "axh", Version: s.Version}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "asre", Version: s.Version}, nil)
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "notify",
 		Description: "Send the owner a Signal message that needs no answer, such as a report or a result. Ends with your turn: send one message per turn.",

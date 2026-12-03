@@ -1,4 +1,4 @@
-// Package store persists task records and small bits of harness state in
+// Package store persists task records and small bits of other state in
 // SQLite. Every write is its own transaction, so a crash loses at most the
 // change in flight, never the file.
 package store
@@ -19,7 +19,9 @@ type Store struct {
 
 // Open opens (creating if needed) the database at path. ":memory:" works for tests.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)")
+	// synchronous(NORMAL) is the setting meant for WAL: a write no longer waits
+	// for an fsync, and only a power loss, not a crash, can drop the latest ones.
+	db, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}

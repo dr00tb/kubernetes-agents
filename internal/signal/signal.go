@@ -88,7 +88,10 @@ type Message struct {
 func (c *Client) Listen(ctx context.Context, handle func(Message)) {
 	for ctx.Err() == nil {
 		err := c.listenOnce(ctx, handle)
-		slog.Warn("signal listener disconnected", "err", err)
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Warn("signal listener disconnected; reconnecting", "err", err)
 		select {
 		case <-ctx.Done():
 		case <-time.After(5 * time.Second):
@@ -103,7 +106,8 @@ func (c *Client) listenOnce(ctx context.Context, handle func(Message)) error {
 		return err
 	}
 	defer conn.Close()
-	go func() { <-ctx.Done(); conn.Close() }()
+	// unblock the read when ctx ends
+	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	slog.Info("listening for Signal messages", "addr", c.RPCAddr)
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 64*1024), 32<<20)

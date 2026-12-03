@@ -14,8 +14,10 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -59,7 +61,7 @@ func (c *Client) do(ctx context.Context, method, p string, body any, accept stri
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	req.Header.Set("Accept", accept)
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	req.Header.Set("User-Agent", "axh")
+	req.Header.Set("User-Agent", "asre")
 	hc := c.HTTP
 	if hc == nil {
 		hc = &http.Client{Timeout: 60 * time.Second}
@@ -124,20 +126,19 @@ type PullRequest struct {
 	Files   map[string]*string `json:"files"`
 }
 
-var (
-	sha40 = regexp.MustCompile(`^[0-9a-f]{40}$`)
-)
+var sha40 = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
-// Validate checks pr against the limits and the allowed path prefixes. With no prefixes, any path outside
-// .github/ is allowed: workflows run with the repository's secrets.
+// Validate checks pr against the limits and the allowed path prefixes. With no
+// prefixes, any path outside .github/ is allowed: workflows run with the
+// repository's secrets.
 func Validate(pr *PullRequest, prefixes []string) error {
 	pr.Title = strings.TrimSpace(pr.Title)
 	pr.Body = strings.TrimSpace(pr.Body)
-	if pr.Title == "" || len(pr.Title) > 100 {
+	if pr.Title == "" || utf8.RuneCountInString(pr.Title) > 100 {
 		return errors.New("title is required and at most 100 characters")
 	}
 	if !sha40.MatchString(pr.BaseSHA) {
-		return errors.New("base_sha must be the commit `axh agent repo` fetched")
+		return errors.New("base_sha must be the commit `asre agent repo` fetched")
 	}
 	if len(pr.Files) == 0 {
 		return errors.New("files must map at least one path to its new content (null deletes it)")
@@ -150,7 +151,7 @@ func Validate(pr *PullRequest, prefixes []string) error {
 		if path.Clean(p) != p || strings.HasPrefix(p, "/") || p == ".." || strings.HasPrefix(p, "../") {
 			return fmt.Errorf("%s: not a clean relative path", p)
 		}
-		if len(prefixes) > 0 && !hasPrefix(p, prefixes) {
+		if len(prefixes) > 0 && !slices.ContainsFunc(prefixes, func(pre string) bool { return strings.HasPrefix(p, pre) }) {
 			return fmt.Errorf("%s: only files under %s can be changed", p, strings.Join(prefixes, ", "))
 		}
 		if len(prefixes) == 0 && strings.HasPrefix(p, ".github/") {
@@ -164,15 +165,6 @@ func Validate(pr *PullRequest, prefixes []string) error {
 		return fmt.Errorf("the change is %d bytes; the limit is %d", total, MaxBytes)
 	}
 	return nil
-}
-
-func hasPrefix(p string, prefixes []string) bool {
-	for _, pre := range prefixes {
-		if strings.HasPrefix(p, pre) {
-			return true
-		}
-	}
-	return false
 }
 
 // Open commits pr's files on top of main of repo to branch and opens a pull request

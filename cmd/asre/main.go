@@ -1,9 +1,11 @@
-// Command axh is an agent harness on AX.
+// Command asre is an SRE agent on AX: it investigates alerts in sandboxes and
+// works with its owner over Signal.
 //
-//	axh serve                         the harness (runs in the cluster)
-//	axh agent <command>               inside a task's sandbox
-//	axh run [-kind k] [-repo o/r] goal start a task
-//	axh tasks                         list tasks
+//	asre serve                          the server (runs in the cluster)
+//	asre agent <command>                inside a task's sandbox
+//	asre run [-repo o/r] goal           start a task
+//	asre tasks                          list tasks
+//	asre cancel <task>                  stop a task and delete its sandbox
 package main
 
 import (
@@ -16,37 +18,39 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
 
-	"github.com/dr00tb/axh/internal/agent"
-	"github.com/dr00tb/axh/internal/axapi"
-	"github.com/dr00tb/axh/internal/config"
-	"github.com/dr00tb/axh/internal/github"
-	"github.com/dr00tb/axh/internal/harness"
-	"github.com/dr00tb/axh/internal/kube"
-	"github.com/dr00tb/axh/internal/server"
-	sig "github.com/dr00tb/axh/internal/signal"
-	"github.com/dr00tb/axh/internal/store"
+	"github.com/dr00tb/asre/internal/agent"
+	"github.com/dr00tb/asre/internal/axapi"
+	"github.com/dr00tb/asre/internal/config"
+	"github.com/dr00tb/asre/internal/github"
+	"github.com/dr00tb/asre/internal/harness"
+	"github.com/dr00tb/asre/internal/kube"
+	"github.com/dr00tb/asre/internal/server"
+	sig "github.com/dr00tb/asre/internal/signal"
+	"github.com/dr00tb/asre/internal/store"
 )
 
 // version is set at build time with -ldflags "-X main.version=..."
 var version = "dev"
 
-const usage = `usage: axh <command>
+const usage = `usage: asre <command>
 
-  serve                                run the harness
-  agent <command>                      commands for use inside a task (axh agent for help)
-  run [-kind k] [-repo o/r] [-title t] "<goal>"
-                                       start a task
+  serve                                run the server
+  agent <command>                      commands for use inside a task (asre agent for help)
+  run [-repo o/r] [-title t] "<goal>"  start a task
   tasks                                list tasks
+  cancel <task>                        stop a task and delete its sandbox
   version
 
-run and tasks read AXH_SERVER (default http://localhost:8080) and AXH_ADMIN_TOKEN.
+run, tasks and cancel read ASRE_SERVER (default http://localhost:8080) and ASRE_ADMIN_TOKEN.
 `
 
 func main() {
@@ -64,6 +68,8 @@ func main() {
 		err = run(os.Args[2:])
 	case "tasks":
 		err = tasks()
+	case "cancel":
+		err = cancel(os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	default:
@@ -71,7 +77,7 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "axh:", err)
+		fmt.Fprintln(os.Stderr, "asre:", err)
 		os.Exit(1)
 	}
 }
@@ -85,9 +91,9 @@ func serve() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	kinds, err := harness.LoadKinds(cfg.ConfigDir)
+	agentCfg, err := harness.LoadAgent(cfg.ConfigDir)
 	if err != nil {
-		return err
+		return fmt.Errorf("agent configuration: %w", err)
 	}
 	st, err := store.Open(cfg.DBPath)
 	if err != nil {
@@ -106,33 +112,29 @@ func serve() error {
 	messenger := &sig.Client{URL: cfg.SignalURL, RPCAddr: cfg.SignalRPCAddr, Bot: cfg.SignalBot, Owner: cfg.SignalMe}
 	repo := &github.Client{API: cfg.GitHubAPI, Token: cfg.GitHubToken}
 
-	h, err := harness.New(cfg, ax, st, messenger, kc, repo, kinds)
+	h, err := harness.New(cfg, ax, st, messenger, kc, repo, agentCfg)
 	if err != nil {
 		return err
 	}
-	go h.Run(ctx)
-	go messenger.Listen(ctx, func(m sig.Message) { h.OnMessage(ctx, m) })
+	// stop the worker before the deferred closes take its database and AX connection away
+	var wg sync.WaitGroup
+	defer func() { stop(); wg.Wait() }()
+	wg.Go(func() { h.Run(ctx) })
+	wg.Go(func() { messenger.Listen(ctx, func(m sig.Message) { h.OnMessage(ctx, m) }) })
 
-	alertKind := "oncall"
-	if _, ok := kinds[alertKind]; !ok {
-		alertKind = ""
-	}
 	srv := &http.Server{
 		Addr:              cfg.Listen,
-		Handler:           (&server.Server{H: h, AdminToken: cfg.AdminToken, Version: version, AlertKind: alertKind}).Handler(),
+		Handler:           (&server.Server{H: h, AdminToken: cfg.AdminToken, Version: version}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	go func() {
+	// ListenAndServe returns as soon as Shutdown begins; wg makes serve wait for it to finish
+	wg.Go(func() {
 		<-ctx.Done()
 		shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutdown)
-	}()
-	names := make([]string, 0, len(kinds))
-	for k := range kinds {
-		names = append(names, k)
-	}
-	slog.Info("axh listening", "addr", cfg.Listen, "version", version, "kinds", names)
+	})
+	slog.Info("asre listening", "addr", cfg.Listen, "version", version)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
@@ -142,7 +144,7 @@ func serve() error {
 // ------------------------------------------------------------------ client
 
 func api(method, path string, body, out any) error {
-	base := os.Getenv("AXH_SERVER")
+	base := os.Getenv("ASRE_SERVER")
 	if base == "" {
 		base = "http://localhost:8080"
 	}
@@ -158,7 +160,7 @@ func api(method, path string, body, out any) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+os.Getenv("AXH_ADMIN_TOKEN"))
+	req.Header.Set("Authorization", "Bearer "+os.Getenv("ASRE_ADMIN_TOKEN"))
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
@@ -180,21 +182,34 @@ func api(method, path string, body, out any) error {
 
 func run(args []string) error {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
-	kind := fs.String("kind", "oncall", "task kind")
 	title := fs.String("title", "", "message header (default: the goal's first line)")
-	repo := fs.String("repo", "", "repository owner/name (default: the kind's first)")
+	repo := fs.String("repo", "", "repository owner/name (default: the agent's first)")
 	_ = fs.Parse(args)
 	goal := strings.Join(fs.Args(), " ")
 	if goal == "" {
-		return errors.New(`usage: axh run [-kind k] [-repo owner/name] [-title t] "<goal>"`)
+		return errors.New(`usage: asre run [-repo owner/name] [-title t] "<goal>"`)
 	}
 	var res struct {
 		Name string `json:"name"`
 	}
-	if err := api(http.MethodPost, "/api/tasks", map[string]string{"kind": *kind, "title": *title, "goal": goal, "repo": *repo}, &res); err != nil {
+	if err := api(http.MethodPost, "/api/tasks", map[string]string{"title": *title, "goal": goal, "repo": *repo}, &res); err != nil {
 		return err
 	}
 	fmt.Println(res.Name)
+	return nil
+}
+
+func cancel(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: asre cancel <task>")
+	}
+	var res struct {
+		Name string `json:"name"`
+	}
+	if err := api(http.MethodDelete, "/api/tasks/"+url.PathEscape(args[0]), nil, &res); err != nil {
+		return err
+	}
+	fmt.Println("cancelled", res.Name)
 	return nil
 }
 
@@ -204,7 +219,7 @@ func tasks() error {
 		return err
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tKIND\tSTATE\tAGE\tTITLE")
+	fmt.Fprintln(w, "NAME\tSTATE\tAGE\tTITLE")
 	for _, t := range list {
 		state := t.State
 		if t.Proposal != "" {
@@ -212,7 +227,7 @@ func tasks() error {
 		} else if t.Asked {
 			state += " (asked)"
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n", t.Name, t.Kind, state, time.Since(t.Created).Round(time.Minute), t.Title)
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", t.Name, state, time.Since(t.Created).Round(time.Minute), t.Title)
 	}
 	return w.Flush()
 }

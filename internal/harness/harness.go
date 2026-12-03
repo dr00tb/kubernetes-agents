@@ -1,6 +1,7 @@
-// Package harness runs agent tasks on AX: it queues them, starts and resumes
-// their sandboxes within limits, relays their messages to the owner on Signal,
-// routes the owner's replies back, and carries out what the owner approves.
+// Package harness is asre's task engine. It queues agent tasks, starts and
+// resumes their AX sandboxes within limits, relays their messages to the owner
+// on Signal, routes the owner's replies back, and carries out what the owner
+// approves.
 package harness
 
 import (
@@ -16,17 +17,16 @@ import (
 	"maps"
 	"regexp"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/dr00tb/axh/internal/axapi"
-	"github.com/dr00tb/axh/internal/config"
-	"github.com/dr00tb/axh/internal/github"
-	"github.com/dr00tb/axh/internal/kube"
-	"github.com/dr00tb/axh/internal/signal"
-	"github.com/dr00tb/axh/internal/store"
+	"github.com/dr00tb/asre/internal/axapi"
+	"github.com/dr00tb/asre/internal/config"
+	"github.com/dr00tb/asre/internal/github"
+	"github.com/dr00tb/asre/internal/kube"
+	"github.com/dr00tb/asre/internal/signal"
+	"github.com/dr00tb/asre/internal/store"
 )
 
 // Task states.
@@ -43,7 +43,6 @@ func active(state string) bool { return state != Done }
 // Task is the harness's record of one AX task.
 type Task struct {
 	Name      string    `json:"name"`
-	Kind      string    `json:"kind"`
 	Title     string    `json:"title"`
 	Goal      string    `json:"goal"`
 	Source    string    `json:"source,omitempty"` // dedup key, e.g. an alert fingerprint
@@ -88,37 +87,42 @@ type Repo interface {
 
 // Harness is safe for concurrent use.
 type Harness struct {
-	cfg     *config.Config
-	ax      axapi.Sandbox
-	store   *store.Store
-	msg     Messenger
-	actor   Actor
-	repo    Repo
-	kinds   map[string]*Kind
-	now     func() time.Time
-	maxPRs  int
-	approve *regexp.Regexp
+	cfg    *config.Config
+	ax     axapi.Sandbox
+	store  *store.Store
+	msg    Messenger
+	actor  Actor
+	repo   Repo
+	agent  *Agent
+	now    func() time.Time
+	maxPRs int
+
+	wake chan struct{} // tells the worker there is something to do before its next tick
 
 	mu           sync.Mutex
 	tasks        map[string]*Task
 	handled      map[string]time.Time // source -> when a task was last started for it
 	created      []time.Time          // task starts in the last hour
 	rateNotified time.Time
-	workspaces   map[string]string // kind -> ready workspace name
+	workspace    string // the workspace tasks start from, once it is ready
 	lastCleanup  time.Time
 	suspendedAt  map[string]time.Time // running tasks AX reports suspended, since when
 }
 
+// approval matches a reply that is an approval and nothing else. A reply with
+// anything more ("ok, but wait until tonight") goes back to the agent as not
+// approved: an approved action runs against the cluster.
+var approval = regexp.MustCompile(`(?i)^(?:(?:yes|yep|yeah|y|ok|okay|sure|approved?|go ahead|go|do it|please|👍)[\s,.!]*)+$`)
+
 // New loads the stored state.
-func New(cfg *config.Config, sb axapi.Sandbox, st *store.Store, msg Messenger, actor Actor, repo Repo, kinds map[string]*Kind) (*Harness, error) {
+func New(cfg *config.Config, sb axapi.Sandbox, st *store.Store, msg Messenger, actor Actor, repo Repo, agent *Agent) (*Harness, error) {
 	h := &Harness{
-		cfg: cfg, ax: sb, store: st, msg: msg, actor: actor, repo: repo, kinds: kinds,
+		cfg: cfg, ax: sb, store: st, msg: msg, actor: actor, repo: repo, agent: agent,
 		now:         time.Now,
 		maxPRs:      5,
-		approve:     regexp.MustCompile(`(?i)^\s*(yes|y|ok|okay|approve|approved|go|go ahead|do it|sure|👍)\b`),
+		wake:        make(chan struct{}, 1),
 		tasks:       map[string]*Task{},
 		handled:     map[string]time.Time{},
-		workspaces:  map[string]string{},
 		suspendedAt: map[string]time.Time{},
 	}
 	err := st.Tasks(func(data []byte) error {
@@ -149,11 +153,21 @@ func (h *Harness) save(t *Task) {
 	}
 }
 
+// saveMeta persists what deduplication and the rate limit remember. Called with h.mu held.
 func (h *Harness) saveMeta() {
-	for k, v := range map[string]any{"handled": h.handled, "created": h.created} {
-		if err := h.store.Put(k, v); err != nil {
-			slog.Error("saving state", "key", k, "err", err)
-		}
+	if err := h.store.Put("handled", h.handled); err != nil {
+		slog.Error("saving state", "key", "handled", "err", err)
+	}
+	if err := h.store.Put("created", h.created); err != nil {
+		slog.Error("saving state", "key", "created", "err", err)
+	}
+}
+
+// kick wakes the worker, so a new task or a reply does not wait for the next tick.
+func (h *Harness) kick() {
+	select {
+	case h.wake <- struct{}{}:
+	default:
 	}
 }
 
@@ -161,12 +175,11 @@ func (h *Harness) saveMeta() {
 
 // NewTask describes a task to start.
 type NewTask struct {
-	Kind   string
 	Title  string // header of every message the task sends
 	Goal   string // the agent's first prompt
 	Source string // optional: one task per source at a time, see Config.Reinvestigate
 	Name   string // optional; generated from Title when empty
-	Repo   string // optional; the kind's first repository when empty
+	Repo   string // optional; the agent's first repository when empty
 }
 
 // ErrSkipped means the task was not created on purpose: one is already active
@@ -175,7 +188,8 @@ var ErrSkipped = errors.New("skipped")
 
 var nonSlug = regexp.MustCompile(`[^a-z0-9]+`)
 
-func slug(s string, n int) string {
+// Slug reduces s to at most n characters of a-z, 0-9 and single dashes.
+func Slug(s string, n int) string {
 	s = strings.Trim(nonSlug.ReplaceAllString(strings.ToLower(s), "-"), "-")
 	if len(s) > n {
 		s = strings.TrimRight(s[:n], "-")
@@ -189,31 +203,24 @@ func randHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// repoFor picks the repository a task of kind k works on: the requested one if
-// the kind allows it, else the kind's first, else the configured default.
-func (h *Harness) repoFor(k *Kind, requested string) (string, error) {
-	if len(k.Repos) == 0 {
-		if requested != "" && requested != h.cfg.GitHubRepo {
-			return "", fmt.Errorf("kind %s only works on %s", k.Name, h.cfg.GitHubRepo)
-		}
-		return h.cfg.GitHubRepo, nil
-	}
-	if requested == "" {
-		return k.Repos[0], nil
-	}
-	if !slices.Contains(k.Repos, requested) {
-		return "", fmt.Errorf("kind %s works on %s, not %s", k.Name, strings.Join(k.Repos, ", "), requested)
+// repoFor picks the repository a task works on: the requested one if the
+// agent may work on it, else the agent's first, if it has any.
+func (h *Harness) repoFor(requested string) (string, error) {
+	repos := h.agent.Repos
+	switch {
+	case requested == "" && len(repos) == 0:
+		return "", nil
+	case requested == "":
+		return repos[0], nil
+	case !slices.Contains(repos, requested):
+		return "", fmt.Errorf("%s is not one of the agent's repositories (%s)", requested, strings.Join(repos, ", "))
 	}
 	return requested, nil
 }
 
 // Submit queues a task. It returns the task's name, or ErrSkipped.
 func (h *Harness) Submit(ctx context.Context, n NewTask) (string, error) {
-	k, ok := h.kinds[n.Kind]
-	if !ok {
-		return "", fmt.Errorf("unknown kind %q", n.Kind)
-	}
-	repo, err := h.repoFor(k, n.Repo)
+	repo, err := h.repoFor(n.Repo)
 	if err != nil {
 		return "", err
 	}
@@ -245,24 +252,27 @@ func (h *Harness) Submit(ctx context.Context, n NewTask) (string, error) {
 	}
 	name := n.Name
 	if name == "" {
-		name = n.Kind + "-" + slug(n.Title, 40) + "-" + randHex(3)
+		name = "task-" + Slug(n.Title, 40) + "-" + randHex(3)
 	}
 	if _, exists := h.tasks[name]; exists {
 		return "", fmt.Errorf("task %s already exists", name)
 	}
 	t := &Task{
-		Name: name, Kind: n.Kind, Title: n.Title, Goal: n.Goal, Source: n.Source, Repo: repo,
+		Name: name, Title: n.Title, Goal: n.Goal, Source: n.Source, Repo: repo,
 		Token: randHex(24), State: Pending,
 		Created: now, Inbox: []string{}, Sent: []int64{},
 	}
 	h.tasks[name] = t
 	h.created = append(h.created, now)
+	// sources that never resolved would otherwise be remembered forever
+	maps.DeleteFunc(h.handled, func(_ string, at time.Time) bool { return now.Sub(at) >= h.cfg.Reinvestigate })
 	if n.Source != "" {
 		h.handled[n.Source] = now
 	}
 	h.save(t)
 	h.saveMeta()
-	slog.Info("queued task", "task", name, "kind", n.Kind)
+	h.kick()
+	slog.Info("queued task", "task", name)
 	return name, nil
 }
 
@@ -272,15 +282,16 @@ func (h *Harness) SourceResolved(ctx context.Context, source string) {
 	h.mu.Lock()
 	delete(h.handled, source)
 	h.saveMeta()
-	var notify []*Task
+	var notify []string
 	for _, t := range h.tasks {
 		if t.Source != source || !active(t.State) {
 			continue
 		}
 		switch t.State {
 		case Awaiting:
-			t.State, t.WantDelete = Done, true
-			notify = append(notify, t)
+			// deleted once the owner has been told: the message needs the task
+			t.State = Done
+			notify = append(notify, t.Name)
 		case Pending:
 			t.State, t.NeverStarted = Done, true
 		default:
@@ -289,55 +300,87 @@ func (h *Harness) SourceResolved(ctx context.Context, source string) {
 		h.save(t)
 	}
 	h.mu.Unlock()
-	for _, t := range notify {
-		if err := h.TaskSend(ctx, t.Name, "**Resolved** It cleared on its own; closing this task."); err != nil {
-			slog.Error("signal send failed", "err", err)
-		}
+	for _, name := range notify {
+		h.taskSend(ctx, name, "**Resolved** It cleared on its own; closing this task.")
+		h.update(name, func(t *Task) {
+			if t.State == Done { // unless the owner replied meanwhile
+				t.WantDelete = true
+			}
+		})
 	}
+	h.kick()
 }
 
 // ------------------------------------------------------------------ worker
 
-// Run applies each kind's Gateways and Workspace, then starts, resumes,
-// suspends and deletes tasks as their state asks, until ctx ends.
+// Run prepares the Gateways and the Workspace in the background, and starts, resumes, suspends and deletes tasks as their state asks, until ctx
+// ends. It works every five seconds, and at once when a task or a reply arrives.
 func (h *Harness) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	wg.Go(func() { h.keepPreparing(ctx) })
 	tick := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	for {
-		if err := h.step(ctx); err != nil {
+		if err := h.step(ctx); err != nil && ctx.Err() == nil {
 			slog.Error("worker step failed", "err", err)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		case <-h.wake:
 		}
 	}
 }
 
-func (h *Harness) ensurePlatform(ctx context.Context, k *Kind) (string, error) {
-	name, manifest := k.workspace(h.cfg.SelfURL, h.cfg.Version)
-	h.mu.Lock()
-	ready := h.workspaces[k.Name] == name
-	h.mu.Unlock()
-	if ready {
-		return name, nil
+// keepPreparing calls prepare until it succeeds. Building a workspace takes
+// minutes, so it happens here, ahead of the first task and off the worker's
+// path. The owner hears about the first failure: until it is fixed, tasks
+// stay queued.
+func (h *Harness) keepPreparing(ctx context.Context) {
+	for wait := 30 * time.Second; ; wait = min(2*wait, 10*time.Minute) {
+		err := h.prepare(ctx)
+		if err == nil {
+			h.kick()
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		slog.Error("preparing workspace", "retry", wait, "err", err)
+		if wait == 30*time.Second {
+			h.sendRaw(ctx, fmt.Sprintf("🤖 The agent's workspace could not be prepared, so tasks are waiting. I keep trying.\n\n%s", truncate(err.Error(), 300)))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
-	for _, gw := range k.gateways {
+}
+
+// prepare applies the Gateways and the Workspace and records the workspace as ready.
+func (h *Harness) prepare(ctx context.Context) error {
+	name, manifest := h.agent.workspace(h.cfg.SelfURL, h.cfg.Version)
+	for _, gw := range h.agent.gateways {
 		if err := h.ax.ApplyGateway(ctx, gw); err != nil {
-			return "", err
+			return err
 		}
 	}
 	if err := h.ax.ApplyWorkspace(ctx, manifest); err != nil {
-		return "", err
+		return err
 	}
-	slog.Info("workspace is ready", "kind", k.Name, "workspace", name)
+	slog.Info("workspace is ready", "workspace", name)
 	h.mu.Lock()
-	h.workspaces[k.Name] = name
+	h.workspace = name
 	h.mu.Unlock()
-	return name, nil
+	return nil
 }
 
+// step reconciles with AX, then makes the lifecycle call each task is due.
+// The calls of one step run side by side: a slow start does not hold up a
+// suspend, and a burst of tasks starts together.
 func (h *Harness) step(ctx context.Context) error {
 	if infos, err := h.ax.Tasks(ctx); err != nil {
 		slog.Warn("listing AX tasks; skipping reconciliation", "err", err)
@@ -360,11 +403,25 @@ func (h *Harness) step(ctx context.Context) error {
 			running++
 		}
 	}
+	ws := h.workspace
 	h.mu.Unlock()
 	// oldest first, so a burst is worked through in order
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].Created.Before(tasks[j].Created) })
+	slices.SortFunc(tasks, func(a, b Task) int { return a.Created.Compare(b.Created) })
 
-	var errs []error
+	var (
+		wg   sync.WaitGroup
+		emu  sync.Mutex
+		errs []error
+	)
+	call := func(what string, fn func() error) {
+		wg.Go(func() {
+			if err := fn(); err != nil {
+				emu.Lock()
+				errs = append(errs, fmt.Errorf("%s: %w", what, err))
+				emu.Unlock()
+			}
+		})
+	}
 	for _, t := range tasks {
 		age := now.Sub(t.Updated)
 		switch {
@@ -373,50 +430,60 @@ func (h *Harness) step(ctx context.Context) error {
 				h.forget(t.Name)
 			}
 		case t.WantDelete || (t.State == Done && age > h.cfg.DoneTTL) || (t.State == Awaiting && age > h.cfg.AwaitingTTL):
-			if err := h.ax.DeleteTask(ctx, t.Name); err != nil {
-				errs = append(errs, fmt.Errorf("deleting %s: %w", t.Name, err))
-				continue
-			}
-			h.forget(t.Name)
+			call("deleting "+t.Name, func() error {
+				if err := h.ax.DeleteTask(ctx, t.Name); err != nil {
+					return err
+				}
+				h.forget(t.Name)
+				return nil
+			})
 		case t.WantSuspend:
-			err := h.ax.SuspendTask(ctx, t.Name)
-			if err != nil {
-				slog.Warn("suspending failed; leaving it as is", "task", t.Name, "err", err)
-			}
-			// a reply may have arrived while suspending; it is resumed next round
-			h.update(t.Name, func(t *Task) { t.WantSuspend = false })
-		case t.State == Pending && running < h.cfg.MaxRunning:
-			k := h.kinds[t.Kind]
-			if k == nil {
-				errs = append(errs, fmt.Errorf("task %s has unknown kind %s", t.Name, t.Kind))
-				continue
-			}
-			ws, err := h.ensurePlatform(ctx, k)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("kind %s: %w", k.Name, err))
-				continue
-			}
-			err = h.ax.CreateTask(ctx, h.taskSpec(k, &t, ws))
-			if err == nil {
-				err = h.ax.ResumeTask(ctx, t.Name)
-			}
-			if err != nil {
-				errs = append(errs, fmt.Errorf("starting %s: %w", t.Name, err))
-				h.failed(ctx, t.Name, "could not be started", err)
-				continue
-			}
+			call("suspending "+t.Name, func() error {
+				err := h.ax.SuspendTask(ctx, t.Name)
+				// a failed suspend is not retried: reconciliation deals with a
+				// sandbox that is still up. A reply that arrived meanwhile is
+				// resumed next round.
+				h.update(t.Name, func(t *Task) { t.WantSuspend = false })
+				return err
+			})
+		// pending tasks wait while the workspace is still being prepared
+		case t.State == Pending && ws != "" && running < h.cfg.MaxRunning:
 			running++
-			h.update(t.Name, func(t *Task) { t.State, t.Workspace, t.Failures = Running, ws, 0 })
+			call("starting "+t.Name, func() error {
+				err := h.ax.CreateTask(ctx, h.taskSpec(&t, ws))
+				if err == nil {
+					err = h.ax.ResumeTask(ctx, t.Name)
+				}
+				if err != nil {
+					h.failed(ctx, t.Name, "could not be started", err)
+					return err
+				}
+				h.update(t.Name, func(t *Task) {
+					t.Workspace, t.Failures = ws, 0
+					if t.State == Pending { // not cancelled meanwhile
+						t.State = Running
+					}
+				})
+				return nil
+			})
 		case t.State == Resuming && running < h.cfg.MaxRunning:
-			if err := h.ax.ResumeTask(ctx, t.Name); err != nil {
-				errs = append(errs, fmt.Errorf("resuming %s: %w", t.Name, err))
-				h.failed(ctx, t.Name, "could not be resumed", err)
-				continue
-			}
 			running++
-			h.update(t.Name, func(t *Task) { t.State, t.Failures = Running, 0 })
+			call("resuming "+t.Name, func() error {
+				if err := h.ax.ResumeTask(ctx, t.Name); err != nil {
+					h.failed(ctx, t.Name, "could not be resumed", err)
+					return err
+				}
+				h.update(t.Name, func(t *Task) {
+					t.Failures = 0
+					if t.State == Resuming { // not cancelled meanwhile
+						t.State = Running
+					}
+				})
+				return nil
+			})
 		}
 	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 
@@ -439,20 +506,18 @@ func (h *Harness) failed(ctx context.Context, name, what string, err error) {
 	if !give {
 		return
 	}
-	msg := fmt.Sprintf("**What** The task %s after %d attempts: %s", what, maxFailures, truncate(err.Error(), 300))
-	if err := h.TaskSend(ctx, name, msg); err != nil {
-		slog.Error("signal send failed", "err", err)
-	}
+	h.taskSend(ctx, name, fmt.Sprintf("**What** The task %s after %d attempts: %s", what, maxFailures, truncate(err.Error(), 300)))
 }
 
+// truncate cuts s to at most n characters, ending in an ellipsis if it was longer.
 func truncate(s string, n int) string {
 	if r := []rune(s); len(r) > n {
-		return string(r[:n]) + "…"
+		return string(r[:n-1]) + "…"
 	}
 	return s
 }
 
-// suspendGrace is how long a running task may be suspended in AX before axh
+// suspendGrace is how long a running task may be suspended in AX before asre
 // treats it as stopped: a resume may still be on its way.
 const suspendGrace = 2 * time.Minute
 
@@ -507,15 +572,12 @@ func (h *Harness) reconcile(ctx context.Context, infos []axapi.TaskInfo) {
 	h.mu.Unlock()
 	for _, c := range closed {
 		slog.Warn("closing task", "task", c.name, "reason", c.why)
-		msg := fmt.Sprintf("**What** The agent stopped: %s.\n**Needs** Nothing; if it repeats, check `ax get task %s`.", c.why, c.name)
-		if err := h.TaskSend(ctx, c.name, msg); err != nil {
-			slog.Error("signal send failed", "err", err)
-		}
+		h.taskSend(ctx, c.name, fmt.Sprintf("**What** The agent stopped: %s.\n**Needs** Nothing; if it repeats, check `ax get task %s`.", c.why, c.name))
 	}
 }
 
-// cleanup deletes workspaces of a kind that are neither current nor used by
-// a task axh tracks, and AX tasks axh created but no longer tracks.
+// cleanup deletes asre's workspaces that are neither current nor used by a
+// task it tracks, and AX tasks asre created but no longer tracks.
 func (h *Harness) cleanup(ctx context.Context, infos []axapi.TaskInfo) error {
 	h.mu.Lock()
 	used := map[string]bool{}
@@ -529,7 +591,7 @@ func (h *Harness) cleanup(ctx context.Context, infos []axapi.TaskInfo) error {
 	h.mu.Unlock()
 	var errs []error
 	for _, i := range infos {
-		if i.Labels["axh-kind"] != "" && !tracked[i.Name] {
+		if i.Labels[ownLabel] != "" && !tracked[i.Name] {
 			slog.Info("deleting untracked task", "task", i.Name)
 			if err := h.ax.DeleteTask(ctx, i.Name); err != nil {
 				errs = append(errs, err)
@@ -540,35 +602,34 @@ func (h *Harness) cleanup(ctx context.Context, infos []axapi.TaskInfo) error {
 	if err != nil {
 		return errors.Join(append(errs, err)...)
 	}
-	for _, k := range h.kinds {
-		current, _ := k.workspace(h.cfg.SelfURL, h.cfg.Version)
-		own := regexp.MustCompile("^" + regexp.QuoteMeta(k.Name) + "-[0-9a-f]{10}$")
-		for _, n := range names {
-			if !own.MatchString(n) || n == current || used[n] {
-				continue
-			}
-			slog.Info("deleting unused workspace", "kind", k.Name, "workspace", n)
-			if err := h.ax.DeleteWorkspace(ctx, n); err != nil {
-				errs = append(errs, err)
-			}
+	current, _ := h.agent.workspace(h.cfg.SelfURL, h.cfg.Version)
+	for _, n := range names {
+		if !ownWorkspace.MatchString(n) || n == current || used[n] {
+			continue
+		}
+		slog.Info("deleting unused workspace", "workspace", n)
+		if err := h.ax.DeleteWorkspace(ctx, n); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func (h *Harness) taskSpec(k *Kind, t *Task, workspace string) axapi.TaskSpec {
+// ownLabel marks the AX tasks asre created.
+const ownLabel = "asre-task"
+
+func (h *Harness) taskSpec(t *Task, workspace string) axapi.TaskSpec {
+	k := h.agent
 	env := map[string]string{
-		"AXH_URL":        h.cfg.SelfURL,
-		"AXH_TASK_TOKEN": t.Token,
-		"AXH_OWNER":      h.cfg.OwnerName,
-		"AXH_REPO":       t.Repo,
+		"ASRE_URL":        h.cfg.SelfURL,
+		"ASRE_TASK_TOKEN": t.Token,
+		"ASRE_OWNER":      h.cfg.OwnerName,
+		"ASRE_REPO":       t.Repo,
 	}
-	for key, v := range k.Env {
-		env[key] = v
-	}
-	labels := map[string]string{"axh-kind": k.Name}
+	maps.Copy(env, k.Env)
+	labels := map[string]string{ownLabel: "true"}
 	if t.Source != "" {
-		labels["axh-source"] = t.Source
+		labels["asre-source"] = t.Source
 	}
 	return axapi.TaskSpec{
 		Name: t.Name, Workspace: workspace, Gateway: k.Gateway, Goal: t.Goal,
@@ -639,8 +700,41 @@ func (h *Harness) TaskSend(ctx context.Context, name, text string) error {
 	return nil
 }
 
+// taskSend is TaskSend for messages asre itself sends about a task; a failure is logged.
+func (h *Harness) taskSend(ctx context.Context, name, text string) {
+	if err := h.TaskSend(ctx, name, text); err != nil {
+		slog.Error("signal send failed", "task", name, "err", err)
+	}
+}
+
+var cancelWord = regexp.MustCompile(`(?i)^cancel[.!]*$`)
+
+// ErrNoTask means there is no task of that name.
+var ErrNoTask = errors.New("no such task")
+
+// Cancel ends a task whatever it is doing: its sandbox is deleted and the
+// task forgotten. Its alert stays handled, so it is not investigated again
+// until it resolves and fires anew.
+func (h *Harness) Cancel(name string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	t, ok := h.tasks[name]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrNoTask, name)
+	}
+	t.State, t.WantDelete, t.WantSuspend = Done, true, false
+	t.Asked, t.Proposal, t.Inbox = false, nil, []string{}
+	h.save(t)
+	h.kick()
+	slog.Info("cancelled task", "task", name)
+	return nil
+}
+
 // OnMessage routes a message from the owner to the task it answers: the one
 // whose message it quotes, or else the one that most recently asked.
+//
+// A message that says only "cancel" cancels that task instead; when no task
+// asked anything, it cancels the one task there is.
 func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
 	h.mu.Lock()
 	var target *Task
@@ -659,6 +753,32 @@ func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
 			}
 		}
 	}
+	if cancelWord.MatchString(strings.TrimSpace(m.Text)) {
+		if target == nil {
+			// a task that is still investigating has sent nothing to quote
+			for _, t := range h.tasks {
+				if !active(t.State) {
+					continue
+				}
+				if target != nil {
+					target = nil
+					break
+				}
+				target = t
+			}
+		}
+		if target == nil {
+			h.mu.Unlock()
+			h.sendRaw(ctx, "🤖 I can't tell which task to cancel. Quote one of its messages, or use `asre cancel <task>`.")
+			return
+		}
+		name, title := target.Name, target.Title
+		h.mu.Unlock()
+		if err := h.Cancel(name); err == nil {
+			h.sendRaw(ctx, fmt.Sprintf("🤖 **%s**\n\nCancelled.", title))
+		}
+		return
+	}
 	if target == nil || target.NeverStarted {
 		h.mu.Unlock()
 		h.sendRaw(ctx, "🤖 No agent task is waiting for a reply. Quote one of my messages to continue that task.")
@@ -673,11 +793,12 @@ func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
 	h.save(target)
 	name := target.Name
 	h.mu.Unlock()
+	defer h.kick()
 
 	owner := h.cfg.OwnerName
 	var note string
 	switch {
-	case proposal != nil && h.approve.MatchString(m.Text):
+	case proposal != nil && approval.MatchString(strings.TrimSpace(m.Text)):
 		// run outside the lock: it calls the Kubernetes API
 		result, err := h.actor.Run(ctx, *proposal)
 		if err != nil {
@@ -730,6 +851,7 @@ func (h *Harness) checkLength(text string) error {
 
 // Notify sends the agent's message; with ask, the task waits for a reply.
 func (h *Harness) Notify(ctx context.Context, name, text string, ask bool) error {
+	text = strings.TrimSpace(text)
 	if err := h.checkLength(text); err != nil {
 		return err
 	}
@@ -742,11 +864,21 @@ func (h *Harness) Notify(ctx context.Context, name, text string, ask bool) error
 	return nil
 }
 
+// Report sends text on the agent's behalf when it ended a turn without a
+// message of its own, shortened to fit: the owner must always hear something.
+func (h *Harness) Report(ctx context.Context, name, text string) error {
+	if text = strings.TrimSpace(text); text == "" {
+		text = "**What** The agent finished without a reply."
+	}
+	return h.TaskSend(ctx, name, truncate(text, h.cfg.MaxMessageChars))
+}
+
 // Propose sends the agent's message with an action the owner can approve.
 func (h *Harness) Propose(ctx context.Context, name string, a kube.Action, text string) error {
 	if err := a.Validate(h.cfg.ProtectedNamespace); err != nil {
 		return &UserError{err.Error()}
 	}
+	text = strings.TrimSpace(text)
 	if err := h.checkLength(text); err != nil {
 		return err
 	}
@@ -823,7 +955,7 @@ func (h *Harness) RepoTarball(ctx context.Context, name string) (string, io.Read
 		return "", nil, fmt.Errorf("no task %s", name)
 	}
 	if repo == "" {
-		repo = h.cfg.GitHubRepo
+		return "", nil, &UserError{"this task has no repository; `repos` in agent.yaml is empty"}
 	}
 	return h.repo.MainTarball(ctx, repo)
 }
@@ -836,12 +968,12 @@ func (h *Harness) PullRequest(ctx context.Context, name string, pr *github.PullR
 		h.mu.Unlock()
 		return "", fmt.Errorf("no task %s", name)
 	}
-	k := h.kinds[t.Kind]
-	prefixes := h.cfg.PRPathPrefixes
-	if k.PRPaths != nil {
-		prefixes = k.PRPaths
+	k := h.agent
+	if t.Repo == "" {
+		h.mu.Unlock()
+		return "", &UserError{"this task has no repository; `repos` in agent.yaml is empty"}
 	}
-	if err := github.Validate(pr, prefixes); err != nil {
+	if err := github.Validate(pr, k.PRPaths); err != nil {
 		h.mu.Unlock()
 		return "", &UserError{err.Error()}
 	}
@@ -852,10 +984,7 @@ func (h *Harness) PullRequest(ctx context.Context, name string, pr *github.PullR
 	t.PRCalls++
 	h.save(t)
 	repo := t.Repo
-	if repo == "" {
-		repo = h.cfg.GitHubRepo
-	}
-	footer := strings.TrimSpace(fmt.Sprintf("Opened by the %s while working on `%s` (task `%s`). %s", k.Agent, t.Title, t.Name, k.PRNote))
+	footer := strings.TrimSpace(fmt.Sprintf("Opened by the %s while working on `%s` (task `%s`). %s", k.Name, t.Title, t.Name, k.PRNote))
 	h.mu.Unlock()
 	url, err := h.repo.Open(ctx, repo, pr, k.BranchPrefix+name, footer)
 	if err != nil {
@@ -871,7 +1000,6 @@ func (h *Harness) PullRequest(ctx context.Context, name string, pr *github.PullR
 // Summary is a task as shown by /status and the API: no token or goal.
 type Summary struct {
 	Name     string    `json:"name"`
-	Kind     string    `json:"kind"`
 	Title    string    `json:"title"`
 	Repo     string    `json:"repo,omitempty"`
 	State    string    `json:"state"`
@@ -889,20 +1017,20 @@ func (h *Harness) Tasks() []Summary {
 	defer h.mu.Unlock()
 	out := make([]Summary, 0, len(h.tasks))
 	for _, t := range h.tasks {
-		s := Summary{Name: t.Name, Kind: t.Kind, Title: t.Title, Repo: t.Repo, State: t.State, Created: t.Created,
+		s := Summary{Name: t.Name, Title: t.Title, Repo: t.Repo, State: t.State, Created: t.Created,
 			Updated: t.Updated, Asked: t.Asked, PR: t.PR, Messages: t.Messages}
 		if t.Proposal != nil {
 			s.Proposal = t.Proposal.String()
 		}
 		out = append(out, s)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Created.After(out[j].Created) })
+	slices.SortFunc(out, func(a, b Summary) int { return b.Created.Compare(a.Created) })
 	return out
 }
 
-// Workspaces returns the ready workspace of each kind.
-func (h *Harness) Workspaces() map[string]string {
+// Workspace returns the name of the workspace tasks start from, or "" while it is being prepared.
+func (h *Harness) Workspace() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return maps.Clone(h.workspaces)
+	return h.workspace
 }
