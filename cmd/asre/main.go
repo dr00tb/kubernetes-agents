@@ -120,7 +120,9 @@ func serve() error {
 	var wg sync.WaitGroup
 	defer func() { stop(); wg.Wait() }()
 	wg.Go(func() { h.Run(ctx) })
-	wg.Go(func() { messenger.Listen(ctx, func(m sig.Message) { h.OnMessage(ctx, m) }) })
+	wg.Go(func() {
+		messenger.Listen(ctx, func(m sig.Message) { h.OnMessage(ctx, m) }, func(connected bool) { h.SignalState(ctx, connected) })
+	})
 
 	srv := &http.Server{
 		Addr:              cfg.Listen,

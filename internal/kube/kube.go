@@ -3,6 +3,7 @@
 package kube
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -10,10 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 )
@@ -60,8 +59,10 @@ func (a *Action) Validate(protected map[string]bool) error {
 
 // Client calls the Kubernetes API from inside the cluster.
 type Client struct {
-	API  string
-	http *http.Client
+	API       string
+	http      *http.Client
+	tokenFile string
+	now       func() time.Time
 }
 
 // InCluster returns a client authenticated with the pod's service account.
@@ -72,23 +73,28 @@ func InCluster(api string) (*Client, error) {
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(ca)
-	return &Client{API: api, http: &http.Client{
+	return &Client{API: api, tokenFile: saDir + "/token", now: time.Now, http: &http.Client{
 		Timeout:   30 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}},
 	}}, nil
 }
 
-func (c *Client) call(ctx context.Context, method, path string, out any) error {
+// call sends a request, with body as a strategic merge patch if there is one,
+// and decodes the JSON reply into out.
+func (c *Client) call(ctx context.Context, method, path string, body []byte, out any) error {
 	// the token is rotated on disk; read it every time
-	token, err := os.ReadFile(saDir + "/token")
+	token, err := os.ReadFile(c.tokenFile)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.API+path, nil)
+	req, err := http.NewRequestWithContext(ctx, method, c.API+path, bytes.NewReader(body))
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
+	if body != nil {
+		req.Header.Set("Content-Type", "application/strategic-merge-patch+json")
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -104,48 +110,31 @@ func (c *Client) call(ctx context.Context, method, path string, out any) error {
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// Run carries out a validated action. A restart deletes the workload's pods so
-// its controller recreates them; the object in Git stays untouched, so ArgoCD
-// sees no drift.
+// Run carries out a validated action. A restart is what `kubectl rollout
+// restart` does: it stamps the pod template, and the workload's controller
+// replaces the pods at the pace its update strategy sets, so a workload with
+// several replicas stays up. ArgoCD does not count the stamp as drift.
 func (c *Client) Run(ctx context.Context, a Action) (string, error) {
+	path := fmt.Sprintf("/apis/apps/v1/namespaces/%s/%s/%s", a.Namespace, workloadKinds[a.Kind], a.Name)
 	var obj struct {
 		Spec struct {
-			Selector struct {
-				MatchLabels map[string]string `json:"matchLabels"`
-			} `json:"selector"`
+			UpdateStrategy struct {
+				Type string `json:"type"`
+			} `json:"updateStrategy"`
 		} `json:"spec"`
 	}
-	if err := c.call(ctx, http.MethodGet, fmt.Sprintf("/apis/apps/v1/namespaces/%s/%s/%s", a.Namespace, workloadKinds[a.Kind], a.Name), &obj); err != nil {
+	if err := c.call(ctx, http.MethodGet, path, nil, &obj); err != nil {
 		return "", err
 	}
-	labels := obj.Spec.Selector.MatchLabels
-	if len(labels) == 0 {
-		return "", fmt.Errorf("the workload has no matchLabels selector")
+	// with OnDelete the controller replaces a pod only once someone deletes it
+	if obj.Spec.UpdateStrategy.Type == "OnDelete" {
+		return "", fmt.Errorf("%s %s/%s has the update strategy OnDelete, so a restart would change nothing until its pods are deleted by hand", a.Kind, a.Namespace, a.Name)
 	}
-	var sel []string
-	for k, v := range labels {
-		sel = append(sel, k+"="+v)
-	}
-	sort.Strings(sel)
-	var pods struct {
-		Items []struct {
-			Metadata struct {
-				Name string `json:"name"`
-			} `json:"metadata"`
-		} `json:"items"`
-	}
-	if err := c.call(ctx, http.MethodGet, fmt.Sprintf("/api/v1/namespaces/%s/pods?labelSelector=%s", a.Namespace, url.QueryEscape(strings.Join(sel, ","))), &pods); err != nil {
+	patch, _ := json.Marshal(map[string]any{"spec": map[string]any{"template": map[string]any{"metadata": map[string]any{
+		"annotations": map[string]string{"kubectl.kubernetes.io/restartedAt": c.now().UTC().Format(time.RFC3339)},
+	}}}})
+	if err := c.call(ctx, http.MethodPatch, path, patch, nil); err != nil {
 		return "", err
 	}
-	var names []string
-	for _, p := range pods.Items {
-		if err := c.call(ctx, http.MethodDelete, fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", a.Namespace, p.Metadata.Name), nil); err != nil {
-			return "", err
-		}
-		names = append(names, p.Metadata.Name)
-	}
-	if len(names) == 0 {
-		return "deleted 0 pods", nil
-	}
-	return fmt.Sprintf("deleted %d pod(s): %s", len(names), strings.Join(names, ", ")), nil
+	return fmt.Sprintf("a rolling restart has started; follow it with `kubectl -n %s rollout status %s/%s`", a.Namespace, a.Kind, a.Name), nil
 }

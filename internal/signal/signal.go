@@ -80,14 +80,16 @@ type Message struct {
 }
 
 // Listen calls handle for every text message the owner sends, until ctx ends.
-// It reconnects when the connection drops.
+// It reconnects when the connection drops, and calls onState whenever it
+// starts or stops hearing: signal-cli keeps no history, so what the owner
+// sends in between is lost, and the caller may want to say so.
 //
 // The daemon pushes one JSON-RPC notification per line to every connected
 // client. (The REST API's receive websocket does not forward them for an
 // account without a phone number, so this goes to the daemon directly.)
-func (c *Client) Listen(ctx context.Context, handle func(Message)) {
+func (c *Client) Listen(ctx context.Context, handle func(Message), onState func(connected bool)) {
 	for ctx.Err() == nil {
-		err := c.listenOnce(ctx, handle)
+		err := c.listenOnce(ctx, handle, onState)
 		if ctx.Err() != nil {
 			return
 		}
@@ -99,7 +101,7 @@ func (c *Client) Listen(ctx context.Context, handle func(Message)) {
 	}
 }
 
-func (c *Client) listenOnce(ctx context.Context, handle func(Message)) error {
+func (c *Client) listenOnce(ctx context.Context, handle func(Message), onState func(connected bool)) error {
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "tcp", c.RPCAddr)
 	if err != nil {
@@ -109,6 +111,8 @@ func (c *Client) listenOnce(ctx context.Context, handle func(Message)) error {
 	// unblock the read when ctx ends
 	defer context.AfterFunc(ctx, func() { conn.Close() })()
 	slog.Info("listening for Signal messages", "addr", c.RPCAddr)
+	onState(true)
+	defer onState(false)
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 64*1024), 32<<20)
 	for sc.Scan() {

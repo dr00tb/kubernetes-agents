@@ -25,11 +25,13 @@ asre run ─────┼─> asre serve ─gRPC─> ax-server ─> task sandb
   nothing, and resumed when the owner replies. Replies quoting a message reach
   that message's task.
 - **Approvals.** An agent can propose restarting a workload; it happens only
-  when the owner approves on Signal, with asre's credentials. The reply has to
+  when the owner approves on Signal, with asre's credentials, as a rolling
+  restart. The reply has to
   be an approval and nothing else (`yes`, `ok, go ahead`, 👍): anything more
   goes back to the agent as instructions.
-- **Pull requests.** An agent edits a copy of the repository and asre opens or
-  updates the task's pull request, limited to configured paths.
+- **Pull requests.** An agent edits a copy of the repository's default branch
+  and asre opens or updates the task's pull request, limited to configured
+  paths.
 - **Limits.** At most `MAX_RUNNING` sandboxes at once and `MAX_TASKS_PER_HOUR`
   new tasks.
 - **Reconciliation.** A task whose sandbox crashed, vanished or stopped
@@ -41,6 +43,10 @@ asre run ─────┼─> asre serve ─gRPC─> ax-server ─> task sandb
 - **Cancel.** Reply `cancel` on Signal, quoting one of the task's messages
   (no quote needed when it is the only task), or run `asre cancel <task>`:
   the sandbox is deleted, whatever it was doing.
+- **Status.** Send `status` on Signal for the list of active tasks.
+- **Missed replies.** signal-cli keeps no history, so a reply sent while asre
+  could not listen (a restart, signal-cli down) is lost. When a task is
+  waiting for one, asre says so once it listens again.
 
 ## Commands
 
