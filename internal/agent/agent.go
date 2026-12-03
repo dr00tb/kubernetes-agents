@@ -1,5 +1,6 @@
-// Package agent is `asre agent`: the commands an agent runs inside its sandbox
-// to talk to asre, and the loop that runs the agent itself.
+// Package agent is `asre agent` and `ard agent`: the commands an agent runs
+// inside its sandbox to talk to the server, and the loop that runs the agent
+// itself.
 package agent
 
 import (
@@ -13,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,52 +24,62 @@ import (
 	"unicode/utf8"
 )
 
-const usage = `usage: asre agent <command>
+const usage = `usage: APP agent <command>
 
   notify "<message>"                       message the owner; nothing to decide
   ask "<message>"                          message the owner; needs an answer
   propose <action> '<json>' "<message>"    propose an action the owner can approve, e.g.
                                            propose restart '{"namespace":"shop","kind":"deployment","name":"api"}' "..."
+  tool <name> '<json>'                     call one of the server's other tools
   repo                                     fresh copy of the repository in /workspace/repo
   pull-request "<title>" "<description>"   open or update this task's pull request
+  build <image> [<directory>]              build the directory's Dockerfile and push the image
+                                           (where the server builds images)
   loop                                     run the agent (the task's command)
 `
 
-// Env holds what asre passes to every task.
+// Env holds what the server passes to every task.
 type Env struct {
+	App                          string // "asre" or "ard"
 	URL, Token, Owner, Workspace string
+	Kubeconfig                   string        // where to write a kubeconfig for the server's Kubernetes proxy, if anywhere
 	TurnTimeout                  time.Duration // how long one turn of the agent may take
 	HTTP                         *http.Client
 }
 
-func envFromOS() *Env {
-	ws := os.Getenv("ASRE_WORKSPACE")
+func envFromOS(app string) *Env {
+	p := strings.ToUpper(app) + "_"
+	ws := os.Getenv(p + "WORKSPACE")
 	if ws == "" {
 		ws = "/workspace"
 	}
-	turn, err := time.ParseDuration(os.Getenv("ASRE_TURN_TIMEOUT"))
+	turn, err := time.ParseDuration(os.Getenv(p + "TURN_TIMEOUT"))
 	if err != nil || turn <= 0 {
 		turn = 30 * time.Minute
 	}
 	return &Env{
+		App:         app,
 		TurnTimeout: turn,
-		URL:         os.Getenv("ASRE_URL"),
-		Token:       os.Getenv("ASRE_TASK_TOKEN"),
-		Owner:       os.Getenv("ASRE_OWNER"),
+		URL:         os.Getenv(p + "URL"),
+		Token:       os.Getenv(p + "TASK_TOKEN"),
+		Owner:       os.Getenv(p + "OWNER"),
+		Kubeconfig:  os.Getenv(p + "KUBECONFIG"),
 		Workspace:   ws,
 		HTTP:        &http.Client{Timeout: 120 * time.Second},
 	}
 }
 
-// Main runs `asre agent <args>` and returns the exit code.
-func Main(args []string) int {
+// Main runs `<app> agent <args>` and returns the exit code.
+func Main(app string, args []string) int {
+	usage := strings.ReplaceAll(usage, "APP", app)
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
 		return 2
 	}
-	e := envFromOS()
+	e := envFromOS(app)
 	if e.URL == "" || e.Token == "" {
-		fmt.Fprintln(os.Stderr, "ASRE_URL and ASRE_TASK_TOKEN must be set; asre agent runs inside a task")
+		p := strings.ToUpper(app)
+		fmt.Fprintf(os.Stderr, "%s_URL and %s_TASK_TOKEN must be set; %s agent runs inside a task\n", p, p, app)
 		return 2
 	}
 	var err error
@@ -90,6 +102,18 @@ func Main(args []string) int {
 		}
 		body["action"], body["text"] = rest[0], strings.Join(rest[2:], " ")
 		err = e.message("propose", body)
+	case "tool":
+		if len(rest) < 1 || len(rest) > 2 {
+			err = errUsage
+			break
+		}
+		err = e.tool(rest[0], append(rest[1:], "{}")[0])
+	case "build":
+		if len(rest) < 1 || len(rest) > 2 {
+			err = errUsage
+			break
+		}
+		err = e.build(context.Background(), rest[0], append(rest[1:], ".")[0])
 	case "repo":
 		err = e.repo()
 	case "pull-request":
@@ -194,10 +218,10 @@ func (e *Env) repo() error {
 	if err := git(dir, "add", "-A"); err != nil {
 		return err
 	}
-	if err := git(dir, "-c", "user.name=asre", "-c", "user.email=asre@localhost", "commit", "-qm", "base "+sha); err != nil {
+	if err := git(dir, "-c", "user.name="+e.App, "-c", "user.email="+e.App+"@localhost", "commit", "-qm", "base "+sha); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".git", "asre-base"), []byte(sha), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".git", "base-sha"), []byte(sha), 0o644); err != nil {
 		return err
 	}
 	fmt.Printf("the repository at %s is in %s\n", sha, dir)
@@ -268,9 +292,13 @@ func git(dir string, args ...string) error {
 
 func (e *Env) pullRequest(title, body string) error {
 	dir := e.repoDir()
-	base, err := os.ReadFile(filepath.Join(dir, ".git", "asre-base"))
+	base, err := os.ReadFile(filepath.Join(dir, ".git", "base-sha"))
 	if err != nil {
-		return errors.New("run `asre agent repo` first")
+		// a repository fetched by asre 0.3 or earlier
+		base, err = os.ReadFile(filepath.Join(dir, ".git", "asre-base"))
+	}
+	if err != nil {
+		return fmt.Errorf("run `%s agent repo` first", e.App)
 	}
 	if err := git(dir, "add", "-A"); err != nil {
 		return err
@@ -330,6 +358,9 @@ func (e *Env) loop(ctx context.Context) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	if err := e.writeKubeconfig(); err != nil {
+		return err
+	}
 	sessionFile := filepath.Join(dir, "session")
 	if _, err := os.Stat(sessionFile); errors.Is(err, os.ErrNotExist) {
 		goal, err := os.ReadFile(os.Getenv("AX_GOAL_FILE"))
@@ -346,10 +377,6 @@ func (e *Env) loop(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	owner := e.Owner
-	if owner == "" {
-		owner = "the owner"
-	}
 	for {
 		var inbox struct {
 			Messages []string `json:"messages"`
@@ -358,7 +385,8 @@ func (e *Env) loop(ctx context.Context) error {
 			return err
 		}
 		if len(inbox.Messages) > 0 {
-			e.turn(ctx, fmt.Sprintf("Reply from %s on Signal: %s", owner, strings.Join(inbox.Messages, "\n")), "--resume", strings.TrimSpace(string(id)))
+			// each message says who it is from
+			e.turn(ctx, strings.Join(inbox.Messages, "\n\n"), "--resume", strings.TrimSpace(string(id)))
 			continue
 		}
 		var done struct {
@@ -388,8 +416,34 @@ func sessionID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
+// writeKubeconfig points kubectl at the server's Kubernetes proxy for this
+// task. The task's token is part of the address: kubectl sends no credentials
+// over plain HTTP, and the sandbox's egress gateway is what carries it.
+func (e *Env) writeKubeconfig() error {
+	if e.Kubeconfig == "" {
+		return nil
+	}
+	cfg := fmt.Sprintf(`apiVersion: v1
+kind: Config
+clusters:
+- name: cluster
+  cluster:
+    server: %s/kube/%s
+contexts:
+- name: cluster
+  context:
+    cluster: cluster
+current-context: cluster
+`, e.URL, e.Token)
+	if err := os.MkdirAll(filepath.Dir(e.Kubeconfig), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(e.Kubeconfig, []byte(cfg), 0o600)
+}
+
 // turn runs one Claude Code turn. The owner must always hear something, so if
-// the agent sent no message, its output or error is sent for it.
+// the agent neither sent a message nor handed its work on, its output or
+// error is sent for it.
 func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	dir := filepath.Join(e.Workspace, ".agent")
 	if err := e.call(http.MethodPost, "turn-start", map[string]any{}, nil); err != nil {
@@ -420,7 +474,7 @@ func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	if err := e.call(http.MethodGet, "turn", nil, &turn); err == nil && turn.Sent {
 		return
 	}
-	// asre shortens a fallback to its message limit
+	// the server shortens a fallback to its message limit
 	text := truncate(strings.TrimSpace(stdout.String()), 4000)
 	if runErr != nil {
 		tail, _ := os.ReadFile(filepath.Join(dir, "errors.log"))
@@ -434,16 +488,16 @@ func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	}
 }
 
-// mcpConfigs returns the MCP config files for Claude Code: asre's own tools,
+// mcpConfigs returns the MCP config files for Claude Code: the server's tools,
 // authenticated with this task's token (a Workspace's MCP servers cannot carry
 // per-task headers), and the Workspace's MCP servers, which AX writes to
 // AX_MCP_CONFIG_FILE.
 func (e *Env) mcpConfigs(dir string) []string {
 	var files []string
 	own, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		"asre": map[string]any{"type": "http", "url": e.URL + "/mcp", "headers": map[string]string{"X-Task-Token": e.Token}},
+		e.App: map[string]any{"type": "http", "url": e.URL + "/mcp", "headers": map[string]string{"X-Task-Token": e.Token}},
 	}})
-	f := filepath.Join(dir, "asre-mcp.json")
+	f := filepath.Join(dir, e.App+"-mcp.json")
 	if err := os.WriteFile(f, own, 0o600); err == nil {
 		files = append(files, f)
 	}
@@ -472,4 +526,138 @@ func appendFile(path string, data []byte) {
 	}
 	defer f.Close()
 	_, _ = f.Write(data)
+}
+
+// tool calls one of the server's tools and prints its result.
+func (e *Env) tool(name, params string) error {
+	if !json.Valid([]byte(params)) {
+		return fmt.Errorf("the parameters must be a JSON object, got %q", params)
+	}
+	var res struct {
+		Result string `json:"result"`
+	}
+	if err := e.call(http.MethodPost, "tool/"+name, json.RawMessage(params), &res); err != nil {
+		return err
+	}
+	fmt.Println(res.Result)
+	return nil
+}
+
+// build sends dir to the server as a build context, waits for the image to be
+// built and pushed, and prints its reference.
+func (e *Env) build(ctx context.Context, image, dir string) error {
+	if _, err := os.Stat(filepath.Join(dir, "Dockerfile")); err != nil {
+		return fmt.Errorf("%s has no Dockerfile", dir)
+	}
+	var buf bytes.Buffer
+	if err := archive(&buf, dir); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.URL+"/task/build?image="+url.QueryEscape(image), &buf)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Task-Token", e.Token)
+	req.Header.Set("Content-Type", "application/gzip")
+	resp, err := e.HTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	resp.Body.Close()
+	var started struct {
+		ID    string `json:"id"`
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(data, &started)
+	if resp.StatusCode != http.StatusOK || started.ID == "" {
+		return fmt.Errorf("failed (HTTP %d): %s", resp.StatusCode, cmp(started.Error, string(bytes.TrimSpace(data))))
+	}
+	fmt.Fprintln(os.Stderr, "building; this takes a few minutes")
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+		}
+		var st struct {
+			Done  bool   `json:"done"`
+			OK    bool   `json:"ok"`
+			Image string `json:"image"`
+			Log   string `json:"log"`
+		}
+		if err := e.call(http.MethodGet, "build/"+started.ID, nil, &st); err != nil {
+			return err
+		}
+		if !st.Done {
+			continue
+		}
+		if !st.OK {
+			return fmt.Errorf("the build failed:\n%s", st.Log)
+		}
+		fmt.Println(st.Image)
+		return nil
+	}
+}
+
+func cmp(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+// archive writes dir as a gzipped tarball, without its .git directory.
+func archive(w io.Writer, dir string) error {
+	gz := gzip.NewWriter(w)
+	tw := tar.NewWriter(gz)
+	err := filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil || rel == "." {
+			return err
+		}
+		if d.IsDir() && d.Name() == ".git" {
+			return filepath.SkipDir
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		link := ""
+		if info.Mode()&os.ModeSymlink != 0 {
+			if link, err = os.Readlink(p); err != nil {
+				return err
+			}
+		} else if !info.Mode().IsRegular() && !info.IsDir() {
+			return nil
+		}
+		h, err := tar.FileInfoHeader(info, link)
+		if err != nil {
+			return err
+		}
+		h.Name = filepath.ToSlash(rel)
+		if err := tw.WriteHeader(h); err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.Copy(tw, f)
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	return gz.Close()
 }

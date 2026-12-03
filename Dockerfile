@@ -6,9 +6,10 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 COPY . .
 ARG VERSION=dev
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
-    CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /asre ./cmd/asre
+    CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /out/ ./cmd/asre ./cmd/ard
 
+# one image for both applications; ard runs with the command /usr/local/bin/ard
 FROM gcr.io/distroless/static-debian12:nonroot
-COPY --from=build /asre /usr/local/bin/asre
+COPY --from=build /out/asre /out/ard /usr/local/bin/
 ENTRYPOINT ["/usr/local/bin/asre"]
 CMD ["serve"]

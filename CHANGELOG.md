@@ -16,6 +16,12 @@ version's section below, so add one before tagging.
 
 - `TURN_TIMEOUT` (default `30m`, as before) sets how long one turn of the
   agent may take.
+- `ard`, a second application on the same engine and in the same image: the
+  owner sends an idea, and a developer agent and a reviewer agent build and
+  deploy a proof of concept in a namespace of its own. See the README.
+- `maxPRCalls` and `doing` in `agent.yaml`: how often a task may update its
+  pull request (default 5, as before) and what a running task is called in
+  the status list (default "investigating", as before).
 
 ### Changed
 
@@ -26,6 +32,9 @@ version's section below, so add one before tagging.
   `asre agent propose restart '{"namespace":…,"kind":…,"name":…}' "<message>"`.
 - A proposal still waiting for an answer during the upgrade is dropped; the
   owner's answer reaches the agent as an ordinary reply.
+- Sandboxes also get `ASRE_TASK`, the task's name.
+- A task that was suspended before the upgrade and is answered after it sees
+  "Reply from <owner> on Signal:" twice in front of the answer.
 
 ## [0.3.1] - 2026-12-03
 
