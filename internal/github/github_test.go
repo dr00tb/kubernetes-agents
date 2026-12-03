@@ -35,3 +35,13 @@ func TestValidate(t *testing.T) {
 		t.Error(".github/ accepted")
 	}
 }
+
+func TestValidateCommitID(t *testing.T) {
+	content := "x"
+	for n, ok := range map[int]bool{40: true, 64: true, 39: false, 50: false} {
+		pr := &PullRequest{Title: "t", BaseSHA: strings.Repeat("a", n), Files: map[string]*string{"a/b": &content}}
+		if err := Validate(pr, nil); (err == nil) != ok {
+			t.Errorf("a commit id of %d characters: %v", n, err)
+		}
+	}
+}

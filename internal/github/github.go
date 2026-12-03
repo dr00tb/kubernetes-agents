@@ -148,7 +148,8 @@ type PullRequest struct {
 	Files   map[string]*string `json:"files"`
 }
 
-var sha40 = regexp.MustCompile(`^[0-9a-f]{40}$`)
+// commitID matches a commit id: 40 hex digits, or 64 in a SHA-256 repository.
+var commitID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 // Validate checks pr against the limits and the allowed path prefixes. With no
 // prefixes, any path outside .github/ is allowed: workflows run with the
@@ -159,8 +160,8 @@ func Validate(pr *PullRequest, prefixes []string) error {
 	if pr.Title == "" || utf8.RuneCountInString(pr.Title) > 100 {
 		return errors.New("title is required and at most 100 characters")
 	}
-	if !sha40.MatchString(pr.BaseSHA) {
-		return errors.New("base_sha must be the commit `asre agent repo` fetched")
+	if !commitID.MatchString(pr.BaseSHA) {
+		return errors.New("base_sha must be the commit the `repo` command fetched")
 	}
 	if len(pr.Files) == 0 {
 		return errors.New("files must map at least one path to its new content (null deletes it)")
