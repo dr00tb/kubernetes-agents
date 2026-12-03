@@ -28,7 +28,7 @@ const usage = `usage: asre agent <command>
   ask "<message>"                          message the owner; needs an answer
   propose-restart <ns> <kind>/<name> "<message>"
                                            propose a restart the owner can approve
-  repo                                     fresh copy of main in /workspace/repo
+  repo                                     fresh copy of the repository in /workspace/repo
   pull-request "<title>" "<description>"   open or update this task's pull request
   loop                                     run the agent (the task's command)
 `
@@ -189,13 +189,13 @@ func (e *Env) repo() error {
 	if err := git(dir, "add", "-A"); err != nil {
 		return err
 	}
-	if err := git(dir, "-c", "user.name=asre", "-c", "user.email=asre@localhost", "commit", "-qm", "main "+sha); err != nil {
+	if err := git(dir, "-c", "user.name=asre", "-c", "user.email=asre@localhost", "commit", "-qm", "base "+sha); err != nil {
 		return err
 	}
 	if err := os.WriteFile(filepath.Join(dir, ".git", "asre-base"), []byte(sha), 0o644); err != nil {
 		return err
 	}
-	fmt.Printf("main at %s is in %s\n", sha, dir)
+	fmt.Printf("the repository at %s is in %s\n", sha, dir)
 	return nil
 }
 

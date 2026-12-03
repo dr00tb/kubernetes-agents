@@ -81,7 +81,7 @@ type Actor interface {
 // Repo opens pull requests.
 type Repo interface {
 	Enabled() bool
-	MainTarball(ctx context.Context, repo string) (string, io.ReadCloser, error)
+	Tarball(ctx context.Context, repo string) (string, io.ReadCloser, error)
 	Open(ctx context.Context, repo string, pr *github.PullRequest, branch, footer string) (string, error)
 }
 
@@ -107,6 +107,8 @@ type Harness struct {
 	workspace    string // the workspace tasks start from, once it is ready
 	lastCleanup  time.Time
 	suspendedAt  map[string]time.Time // running tasks AX reports suspended, since when
+	listening    bool                 // connected to Signal's incoming messages
+	heard        time.Time            // when asre last knew it was listening
 }
 
 // approval matches a reply that is an approval and nothing else. A reply with
@@ -140,6 +142,9 @@ func New(cfg *config.Config, sb axapi.Sandbox, st *store.Store, msg Messenger, a
 		return nil, err
 	}
 	if err := st.Get("created", &h.created); err != nil {
+		return nil, err
+	}
+	if err := st.Get("heard", &h.heard); err != nil {
 		return nil, err
 	}
 	return h, nil
@@ -411,6 +416,10 @@ func (h *Harness) step(ctx context.Context) error {
 		}
 	}
 	ws := h.workspace
+	// a heartbeat, so that after a crash asre knows since when it has been deaf
+	if h.listening && now.Sub(h.heard) >= 15*time.Second {
+		h.markHeard(now)
+	}
 	h.mu.Unlock()
 	// oldest first, so a burst is worked through in order
 	slices.SortFunc(tasks, func(a, b Task) int { return a.Created.Compare(b.Created) })
@@ -714,7 +723,97 @@ func (h *Harness) taskSend(ctx context.Context, name, text string) {
 	}
 }
 
-var cancelWord = regexp.MustCompile(`(?i)^cancel[.!]*$`)
+var (
+	cancelWord = regexp.MustCompile(`(?i)^cancel[.!]*$`)
+	statusWord = regexp.MustCompile(`(?i)^status[.!?]*$`)
+)
+
+// expectsReply reports whether the task asked the owner something.
+func (t *Task) expectsReply() bool {
+	return t.State == Awaiting || (t.State == Running && t.Asked)
+}
+
+// statusText lists the active tasks, oldest first, for the owner on Signal.
+func (h *Harness) statusText() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var tasks []*Task
+	for _, t := range h.tasks {
+		if active(t.State) {
+			tasks = append(tasks, t)
+		}
+	}
+	slices.SortFunc(tasks, func(a, b *Task) int { return a.Created.Compare(b.Created) })
+	var b strings.Builder
+	if len(tasks) == 0 {
+		b.WriteString("🤖 No active tasks.")
+	} else {
+		b.WriteString("🤖 **Tasks**\n")
+	}
+	now := h.now()
+	for _, t := range tasks {
+		state := map[string]string{Pending: "queued", Running: "investigating", Awaiting: "waiting for your reply", Resuming: "resuming"}[t.State]
+		if t.State == Running && t.Asked {
+			state = "waiting for your reply"
+		}
+		fmt.Fprintf(&b, "\n**%s** %s, started %s ago", t.Title, state, age(now.Sub(t.Created)))
+		if t.PR != "" {
+			b.WriteString(", " + t.PR)
+		}
+	}
+	if h.workspace == "" {
+		b.WriteString("\n\nThe workspace is still being prepared; tasks start once it is ready.")
+	}
+	return b.String()
+}
+
+// age formats d coarsely: 40s, 12m, 5h, 3d.
+func age(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd", int(d.Hours()/24))
+}
+
+// markHeard records that asre is, or just stopped, listening. Called with h.mu held.
+func (h *Harness) markHeard(now time.Time) {
+	h.heard = now
+	if err := h.store.Put("heard", now); err != nil {
+		slog.Error("saving state", "key", "heard", "err", err)
+	}
+}
+
+// deafNotice is how long asre must have been unable to hear Signal before it
+// says so: shorter gaps are reconnects nobody replies within.
+const deafNotice = 30 * time.Second
+
+// SignalState is called when asre starts or stops hearing the owner's
+// messages. Signal keeps no history for asre to catch up on, so after a gap
+// (a restart, signal-cli being down) a reply sent meanwhile is lost; if a
+// task is waiting for one, the owner is told to send it again.
+func (h *Harness) SignalState(ctx context.Context, connected bool) {
+	h.mu.Lock()
+	now := h.now()
+	var gap time.Duration
+	if connected && !h.heard.IsZero() {
+		gap = now.Sub(h.heard)
+	}
+	h.listening = connected
+	h.markHeard(now)
+	waiting := false
+	for _, t := range h.tasks {
+		waiting = waiting || t.expectsReply()
+	}
+	h.mu.Unlock()
+	if gap > deafNotice && waiting {
+		h.sendRaw(ctx, fmt.Sprintf("🤖 I could not hear Signal for the last %s. If you replied to a task in that time, send it again.", age(gap)))
+	}
+}
 
 // ErrNoTask means there is no task of that name.
 var ErrNoTask = errors.New("no such task")
@@ -741,8 +840,13 @@ func (h *Harness) Cancel(name string) error {
 // whose message it quotes, or else the one that most recently asked.
 //
 // A message that says only "cancel" cancels that task instead; when no task
-// asked anything, it cancels the one task there is.
+// asked anything, it cancels the one task there is. One that says only
+// "status", quoting nothing, is answered with the list of active tasks.
 func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
+	if m.Quoted == 0 && statusWord.MatchString(strings.TrimSpace(m.Text)) {
+		h.sendRaw(ctx, h.statusText())
+		return
+	}
 	h.mu.Lock()
 	var target *Task
 	if m.Quoted != 0 {
@@ -755,7 +859,7 @@ func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
 	}
 	if target == nil {
 		for _, t := range h.tasks {
-			if (t.State == Awaiting || (t.State == Running && t.Asked)) && (target == nil || t.Updated.After(target.Updated)) {
+			if t.expectsReply() && (target == nil || t.Updated.After(target.Updated)) {
 				target = t
 			}
 		}
@@ -949,7 +1053,7 @@ func (h *Harness) TurnDone(name string) bool {
 // RepoEnabled reports whether pull requests are configured.
 func (h *Harness) RepoEnabled() bool { return h.repo != nil && h.repo.Enabled() }
 
-// RepoTarball returns the commit of main of the task's repository and a tarball of it.
+// RepoTarball returns the head commit of the default branch of the task's repository and a tarball of it.
 func (h *Harness) RepoTarball(ctx context.Context, name string) (string, io.ReadCloser, error) {
 	h.mu.Lock()
 	t, ok := h.tasks[name]
@@ -964,7 +1068,7 @@ func (h *Harness) RepoTarball(ctx context.Context, name string) (string, io.Read
 	if repo == "" {
 		return "", nil, &UserError{"this task has no repository; `repos` in agent.yaml is empty"}
 	}
-	return h.repo.MainTarball(ctx, repo)
+	return h.repo.Tarball(ctx, repo)
 }
 
 // PullRequest opens or updates the task's pull request.

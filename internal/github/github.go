@@ -96,11 +96,29 @@ func (c *Client) json(ctx context.Context, method, p string, body, out any) erro
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// MainTarball returns the commit SHA of main of repo (owner/name) and a
-// gzipped tarball of it. The caller closes the reader.
-func (c *Client) MainTarball(ctx context.Context, repoName string) (string, io.ReadCloser, error) {
+// defaultBranch returns the name of repo's default branch.
+func (c *Client) defaultBranch(ctx context.Context, repo string) (string, error) {
+	var r struct {
+		DefaultBranch string `json:"default_branch"`
+	}
+	if err := c.json(ctx, http.MethodGet, repo, nil, &r); err != nil {
+		return "", err
+	}
+	if r.DefaultBranch == "" {
+		return "", errors.New("the repository has no default branch")
+	}
+	return r.DefaultBranch, nil
+}
+
+// Tarball returns the commit SHA at the head of the default branch of repo
+// (owner/name) and a gzipped tarball of it. The caller closes the reader.
+func (c *Client) Tarball(ctx context.Context, repoName string) (string, io.ReadCloser, error) {
 	repo := "/repos/" + repoName
-	resp, err := c.do(ctx, http.MethodGet, repo+"/commits/main", nil, "application/vnd.github.sha")
+	base, err := c.defaultBranch(ctx, repo)
+	if err != nil {
+		return "", nil, err
+	}
+	resp, err := c.do(ctx, http.MethodGet, repo+"/commits/"+url.PathEscape(base), nil, "application/vnd.github.sha")
 	if err != nil {
 		return "", nil, err
 	}
@@ -167,17 +185,22 @@ func Validate(pr *PullRequest, prefixes []string) error {
 	return nil
 }
 
-// Open commits pr's files on top of main of repo to branch and opens a pull request
-// for it, or updates the one already open for that branch. footer is appended
-// to the description. It returns the pull request's URL.
+// Open commits pr's files on top of the default branch of repo to branch and
+// opens a pull request for it, or updates the one already open for that
+// branch. footer is appended to the description. It returns the pull
+// request's URL.
 func (c *Client) Open(ctx context.Context, repoName string, pr *PullRequest, branch, footer string) (string, error) {
 	repo := "/repos/" + repoName
+	base, err := c.defaultBranch(ctx, repo)
+	if err != nil {
+		return "", err
+	}
 	var ref struct {
 		Object struct {
 			SHA string `json:"sha"`
 		} `json:"object"`
 	}
-	if err := c.json(ctx, http.MethodGet, repo+"/git/ref/heads/main", nil, &ref); err != nil {
+	if err := c.json(ctx, http.MethodGet, repo+"/git/ref/heads/"+base, nil, &ref); err != nil {
 		return "", err
 	}
 	head := ref.Object.SHA
@@ -197,7 +220,7 @@ func (c *Client) Open(ctx context.Context, repoName string, pr *PullRequest, bra
 			}
 		}
 		if len(clash) > 0 {
-			return "", &Error{Status: http.StatusConflict, Message: "changed on main since you fetched it: " +
+			return "", &Error{Status: http.StatusConflict, Message: "changed on " + base + " since you fetched it: " +
 				strings.Join(clash, ", ") + "; fetch the repository again and redo the change"}
 		}
 	}
@@ -253,7 +276,7 @@ func (c *Client) Open(ctx context.Context, repoName string, pr *PullRequest, bra
 	if err := c.json(ctx, http.MethodPost, repo+"/git/commits", map[string]any{"message": message, "tree": sha.SHA, "parents": []string{head}}, &sha); err != nil {
 		return "", err
 	}
-	err := c.json(ctx, http.MethodPost, repo+"/git/refs", map[string]any{"ref": "refs/heads/" + branch, "sha": sha.SHA}, nil)
+	err = c.json(ctx, http.MethodPost, repo+"/git/refs", map[string]any{"ref": "refs/heads/" + branch, "sha": sha.SHA}, nil)
 	var ge *Error
 	if errors.As(err, &ge) && ge.Status == http.StatusUnprocessableEntity {
 		// this task's own branch from an earlier call: replace it with the new version
@@ -276,7 +299,7 @@ func (c *Client) Open(ctx context.Context, repoName string, pr *PullRequest, bra
 	if len(open) > 0 {
 		err = c.json(ctx, http.MethodPatch, fmt.Sprintf("%s/pulls/%d", repo, open[0].Number), map[string]any{"title": pr.Title, "body": body}, &out)
 	} else {
-		err = c.json(ctx, http.MethodPost, repo+"/pulls", map[string]any{"title": pr.Title, "head": branch, "base": "main", "body": body}, &out)
+		err = c.json(ctx, http.MethodPost, repo+"/pulls", map[string]any{"title": pr.Title, "head": branch, "base": base, "body": body}, &out)
 	}
 	return out.URL, err
 }

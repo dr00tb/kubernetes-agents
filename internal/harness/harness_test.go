@@ -415,6 +415,70 @@ func TestCancel(t *testing.T) {
 	}
 }
 
+func TestStatus(t *testing.T) {
+	e := newEnv(t)
+	now := time.Now()
+	e.h.now = func() time.Time { return now }
+	e.h.OnMessage(ctx, signal.Message{Text: "status"})
+	if e.sig.last() != "🤖 No active tasks." {
+		t.Fatalf("no tasks: %q", e.sig.last())
+	}
+	a := submit(t, e.h, "a")
+	_ = e.h.step(ctx)
+	_ = e.h.Notify(ctx, a, "**Choose** 1) x", true)
+	now = now.Add(12 * time.Minute)
+	e.h.OnMessage(ctx, signal.Message{Text: "Status?"})
+	want := "🤖 **Tasks**\n\n**ShopWebUnavailable** waiting for your reply, started 12m ago"
+	if e.sig.last() != want {
+		t.Fatalf("got %q\nwant %q", e.sig.last(), want)
+	}
+	// it was a command, not an answer to the task
+	if got := e.state(a); !got.Asked || len(got.Inbox) != 0 {
+		t.Fatalf("task after status: %+v", got)
+	}
+}
+
+func TestDeafNotice(t *testing.T) {
+	e := newEnv(t)
+	now := time.Now()
+	e.h.now = func() time.Time { return now }
+	a := submit(t, e.h, "a")
+	_ = e.h.step(ctx)
+	e.h.SignalState(ctx, true) // first connection ever: nothing to compare with
+	_ = e.h.Notify(ctx, a, "**Choose** 1) x", true)
+	sent := len(e.sig.sent)
+
+	// a quick reconnect is not worth a message
+	e.h.SignalState(ctx, false)
+	now = now.Add(10 * time.Second)
+	e.h.SignalState(ctx, true)
+	if len(e.sig.sent) != sent {
+		t.Fatalf("message after a short gap: %q", e.sig.last())
+	}
+
+	// a crash: no disconnect is recorded, only the last heartbeat
+	now = now.Add(20 * time.Second)
+	_ = e.h.step(ctx)
+	now = now.Add(5 * time.Minute)
+	e.reopen(t)
+	e.h.now = func() time.Time { return now }
+	e.h.SignalState(ctx, true)
+	if !strings.Contains(e.sig.last(), "could not hear Signal for the last 5m") {
+		t.Fatalf("after a long gap: %q", e.sig.last())
+	}
+
+	// nobody is waiting for a reply: nothing to resend
+	e.h.Inbox(a)
+	e.h.update(a, func(t *Task) { t.Asked = false })
+	sent = len(e.sig.sent)
+	e.h.SignalState(ctx, false)
+	now = now.Add(time.Hour)
+	e.h.SignalState(ctx, true)
+	if len(e.sig.sent) != sent {
+		t.Fatalf("message with no task waiting: %q", e.sig.last())
+	}
+}
+
 func TestProposeValidation(t *testing.T) {
 	e := newEnv(t)
 	a := submit(t, e.h, "a")

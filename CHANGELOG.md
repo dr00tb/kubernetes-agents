@@ -12,6 +12,28 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-03
+
+### Added
+
+- `status` on Signal, quoting nothing, is answered with the active tasks:
+  what each is doing, since when, and its pull request.
+- After asre could not listen to Signal for more than 30 seconds (a restart,
+  signal-cli being down), it says so if a task is waiting for a reply.
+  signal-cli keeps no history, so such a reply is lost and has to be sent
+  again.
+
+### Changed
+
+- **An approved restart is a rolling restart**, what `kubectl rollout
+  restart` does, instead of deleting every pod at once: a workload with
+  several replicas stays up. asre's service account now needs `get` and
+  `patch` on deployments, statefulsets and daemonsets, and no longer `list`
+  and `delete` on pods. A workload with the update strategy `OnDelete` is
+  refused, with the reason given to the agent.
+- The repository copy and pull requests use the repository's default branch
+  instead of assuming `main`.
+
 ### Fixed
 
 - asre told the owner the workspace could not be prepared after a single
@@ -168,7 +190,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/dr00tb/asre/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/dr00tb/asre/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dr00tb/asre/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/dr00tb/asre/releases/tag/v0.1.0
