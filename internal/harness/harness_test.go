@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dr00tb/axh/internal/axapi"
-	"github.com/dr00tb/axh/internal/config"
-	"github.com/dr00tb/axh/internal/kube"
-	"github.com/dr00tb/axh/internal/signal"
-	"github.com/dr00tb/axh/internal/store"
+	"github.com/dr00tb/asre/internal/axapi"
+	"github.com/dr00tb/asre/internal/config"
+	"github.com/dr00tb/asre/internal/kube"
+	"github.com/dr00tb/asre/internal/signal"
+	"github.com/dr00tb/asre/internal/store"
 )
 
 type fakeAX struct {
@@ -113,17 +113,14 @@ type env struct {
 	actor *fakeActor
 	db    string
 	cfg   *config.Config
-	kinds map[string]*Kind
+	agent *Agent
 }
 
-func testKinds(t *testing.T) map[string]*Kind {
-	dir := filepath.Join(t.TempDir(), "oncall")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+func testAgent(t *testing.T) *Agent {
+	dir := t.TempDir()
 	files := map[string]string{
-		"kind.yaml":      "gateway: oncall-agent\nagent: on-call agent\nbranchPrefix: oncall/\ncommand: [/workspace/bin/axh, agent, loop]\nenv:\n  FOO: bar\n",
-		"workspace.yaml": "metadata:\n  name: WORKSPACE_NAME\n# AXH_URL/bin/axh?v=AXH_VERSION\n",
+		"agent.yaml":     "gateway: oncall-agent\nname: on-call agent\nbranchPrefix: oncall/\ncommand: [/workspace/bin/asre, agent, loop]\nrepos: [dr00tb/a, dr00tb/b]\nenv:\n  FOO: bar\n",
+		"workspace.yaml": "metadata:\n  name: WORKSPACE_NAME\n# ASRE_URL/bin/asre?v=ASRE_VERSION\n",
 		"gateway.yaml":   "metadata:\n  name: oncall-agent\n",
 	}
 	for n, c := range files {
@@ -131,25 +128,25 @@ func testKinds(t *testing.T) map[string]*Kind {
 			t.Fatal(err)
 		}
 	}
-	kinds, err := LoadKinds(filepath.Dir(dir))
+	a, err := LoadAgent(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return kinds
+	return a
 }
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
 	e := &env{
 		ax: &fakeAX{states: map[string]string{}, deleted: map[string]bool{}}, sig: &fakeSignal{}, actor: &fakeActor{},
-		db: filepath.Join(t.TempDir(), "axh.db"),
+		db: filepath.Join(t.TempDir(), "asre.db"),
 		cfg: &config.Config{
-			SelfURL: "http://axh:8080", Version: "test", MaxRunning: 1, MaxTasksPerHour: 6,
+			SelfURL: "http://asre:8080", Version: "test", MaxRunning: 1, MaxTasksPerHour: 6,
 			DoneTTL: 48 * time.Hour, AwaitingTTL: 168 * time.Hour, Reinvestigate: 168 * time.Hour,
-			MaxMessageChars: 450, OwnerName: "Adam", RunTimeout: 45 * time.Minute, GitHubRepo: "dr00tb/kubernetes",
+			MaxMessageChars: 450, OwnerName: "Adam", RunTimeout: 45 * time.Minute,
 			ProtectedNamespace: map[string]bool{"kube-system": true},
 		},
-		kinds: testKinds(t),
+		agent: testAgent(t),
 	}
 	e.reopen(t)
 	return e
@@ -163,8 +160,12 @@ func (e *env) reopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	h, err := New(e.cfg, e.ax, st, e.sig, e.actor, nil, e.kinds)
+	h, err := New(e.cfg, e.ax, st, e.sig, e.actor, nil, e.agent)
 	if err != nil {
+		t.Fatal(err)
+	}
+	// Run prepares the workspace in the background; tests step by hand
+	if err := h.prepare(ctx); err != nil {
 		t.Fatal(err)
 	}
 	e.h = h
@@ -180,7 +181,7 @@ var ctx = context.Background()
 
 func submit(t *testing.T, h *Harness, source string) string {
 	t.Helper()
-	name, err := h.Submit(ctx, NewTask{Kind: "oncall", Title: "ShopWebUnavailable", Goal: "web is down", Source: source})
+	name, err := h.Submit(ctx, NewTask{Title: "ShopWebUnavailable", Goal: "web is down", Source: source})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,20 +191,20 @@ func submit(t *testing.T, h *Harness, source string) string {
 func TestDedupAndResolveSurviveRestart(t *testing.T) {
 	e := newEnv(t)
 	name := submit(t, e.h, "alert-abc")
-	if _, err := e.h.Submit(ctx, NewTask{Kind: "oncall", Title: "x", Goal: "g", Source: "alert-abc"}); !errors.Is(err, ErrSkipped) {
+	if _, err := e.h.Submit(ctx, NewTask{Title: "x", Goal: "g", Source: "alert-abc"}); !errors.Is(err, ErrSkipped) {
 		t.Fatalf("second submit for an active source: got %v, want ErrSkipped", err)
 	}
 	// finish the task, then restart: still within the reinvestigate window
 	e.h.update(name, func(t *Task) { t.State = Done })
 	e.reopen(t)
-	if _, err := e.h.Submit(ctx, NewTask{Kind: "oncall", Title: "x", Goal: "g", Source: "alert-abc"}); !errors.Is(err, ErrSkipped) {
+	if _, err := e.h.Submit(ctx, NewTask{Title: "x", Goal: "g", Source: "alert-abc"}); !errors.Is(err, ErrSkipped) {
 		t.Fatalf("submit within the reinvestigate window after restart: got %v, want ErrSkipped", err)
 	}
 	// the alert resolves, the harness restarts, and the alert fires again:
 	// it must be investigated (the receiver's 0.4.1 bug)
 	e.h.SourceResolved(ctx, "alert-abc")
 	e.reopen(t)
-	if _, err := e.h.Submit(ctx, NewTask{Kind: "oncall", Title: "x", Goal: "g", Source: "alert-abc"}); err != nil {
+	if _, err := e.h.Submit(ctx, NewTask{Title: "x", Goal: "g", Source: "alert-abc"}); err != nil {
 		t.Fatalf("submit after resolve and restart: %v", err)
 	}
 }
@@ -213,11 +214,11 @@ func TestRateLimit(t *testing.T) {
 	e.cfg.MaxTasksPerHour = 2
 	submit(t, e.h, "a")
 	submit(t, e.h, "b")
-	if _, err := e.h.Submit(ctx, NewTask{Kind: "oncall", Title: "c", Goal: "g", Source: "c"}); !errors.Is(err, ErrSkipped) {
+	if _, err := e.h.Submit(ctx, NewTask{Title: "c", Goal: "g", Source: "c"}); !errors.Is(err, ErrSkipped) {
 		t.Fatalf("got %v, want ErrSkipped", err)
 	}
 	e.h.now = func() time.Time { return time.Now().Add(61 * time.Minute) }
-	if _, err := e.h.Submit(ctx, NewTask{Kind: "oncall", Title: "c", Goal: "g", Source: "c"}); err != nil {
+	if _, err := e.h.Submit(ctx, NewTask{Title: "c", Goal: "g", Source: "c"}); err != nil {
 		t.Fatalf("after an hour: %v", err)
 	}
 }
@@ -237,10 +238,10 @@ func TestLifecycle(t *testing.T) {
 		t.Fatalf("b: %s, want pending", got)
 	}
 	spec := e.ax.created[0]
-	if spec.Env["FOO"] != "bar" || spec.Env["AXH_TASK_TOKEN"] == "" || spec.Labels["axh-source"] != "a" || spec.Gateway != "oncall-agent" {
+	if spec.Env["FOO"] != "bar" || spec.Env["ASRE_TASK_TOKEN"] == "" || spec.Labels["asre-source"] != "a" || spec.Gateway != "oncall-agent" {
 		t.Fatalf("task spec: %+v", spec)
 	}
-	if !strings.HasPrefix(spec.Workspace, "oncall-") {
+	if !strings.HasPrefix(spec.Workspace, "asre-") {
 		t.Fatalf("workspace %q", spec.Workspace)
 	}
 
@@ -304,14 +305,113 @@ func TestQuotedReplyAndApproval(t *testing.T) {
 		t.Fatalf("inbox: %q", inbox)
 	}
 
+	// an approval with a condition attached is not an approval
+	for _, text := range []string{"ok but wait until tonight", "go away", "yesterday", "yes and restart web too"} {
+		_ = e.h.Propose(ctx, a, act, "**What** again")
+		e.h.OnMessage(ctx, signal.Message{Text: text})
+		if len(e.actor.ran) != 1 {
+			t.Fatalf("%q was taken as an approval", text)
+		}
+		e.h.Inbox(a)
+	}
+	for i, text := range []string{"👍", "Yes, go ahead.", " ok do it!"} {
+		_ = e.h.Propose(ctx, a, act, "**What** again")
+		e.h.OnMessage(ctx, signal.Message{Text: text})
+		if len(e.actor.ran) != 2+i {
+			t.Fatalf("%q was not taken as an approval", text)
+		}
+		e.h.Inbox(a)
+	}
+	ran := len(e.actor.ran)
+
 	// a refusal runs nothing
 	_ = e.h.Propose(ctx, a, act, "**What** again")
-	e.h.OnMessage(ctx, signal.Message{Text: "no, check the cache first", Quoted: e.state(a).Sent[1]})
-	if len(e.actor.ran) != 1 {
+	sent := e.state(a).Sent
+	e.h.OnMessage(ctx, signal.Message{Text: "no, check the cache first", Quoted: sent[len(sent)-1]})
+	if len(e.actor.ran) != ran {
 		t.Fatal("a refused proposal was run")
 	}
 	if inbox := e.h.Inbox(a); !strings.Contains(inbox[0], "did not approve") {
 		t.Fatalf("inbox: %q", inbox)
+	}
+}
+
+func TestWaitsForWorkspace(t *testing.T) {
+	e := newEnv(t)
+	e.h.workspace = ""
+	a := submit(t, e.h, "a")
+	if err := e.h.step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.state(a).State; got != Pending {
+		t.Fatalf("without a ready workspace: %s, want pending", got)
+	}
+	if err := e.h.prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = e.h.step(ctx)
+	if got := e.state(a).State; got != Running {
+		t.Fatalf("with a ready workspace: %s, want running", got)
+	}
+}
+
+func TestBurstStartsTogether(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.MaxRunning = 2
+	a, b, c := submit(t, e.h, "a"), submit(t, e.h, "b"), submit(t, e.h, "c")
+	_ = e.h.step(ctx)
+	if e.state(a).State != Running || e.state(b).State != Running || e.state(c).State != Pending {
+		t.Fatalf("states: %s %s %s", e.state(a).State, e.state(b).State, e.state(c).State)
+	}
+}
+
+func TestCancel(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.MaxRunning = 1
+	a, b := submit(t, e.h, "a"), submit(t, e.h, "b")
+	_ = e.h.step(ctx)
+	// from the CLI: a running task and a queued one
+	for _, name := range []string{a, b} {
+		if err := e.h.Cancel(name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.h.Cancel("nope"); !errors.Is(err, ErrNoTask) {
+		t.Fatalf("unknown task: %v", err)
+	}
+	_ = e.h.step(ctx)
+	if len(e.h.tasks) != 0 || !slices.Contains(e.ax.calls, "delete "+a) {
+		t.Fatalf("tasks %v, calls %v", e.h.tasks, e.ax.calls)
+	}
+	// a cancelled alert is not picked up again while it keeps firing
+	if _, err := e.h.Submit(ctx, NewTask{Title: "x", Goal: "g", Source: "a"}); !errors.Is(err, ErrSkipped) {
+		t.Fatalf("resubmit after cancel: %v", err)
+	}
+
+	// on Signal: the only task there is needs no quote
+	c := submit(t, e.h, "c")
+	_ = e.h.step(ctx)
+	e.h.OnMessage(ctx, signal.Message{Text: "Cancel"})
+	if got := e.state(c); got.State != Done || !got.WantDelete {
+		t.Fatalf("after cancel on Signal: %+v", got)
+	}
+	if !strings.Contains(e.sig.last(), "Cancelled.") {
+		t.Fatalf("message: %q", e.sig.last())
+	}
+	_ = e.h.step(ctx)
+
+	// with two tasks and none asking, it has to be quoted
+	d, f := submit(t, e.h, "d"), submit(t, e.h, "f")
+	e.cfg.MaxRunning = 2
+	_ = e.h.step(ctx)
+	e.h.OnMessage(ctx, signal.Message{Text: "cancel"})
+	if !strings.Contains(e.sig.last(), "can't tell which task") || e.state(d).State != Running {
+		t.Fatalf("ambiguous cancel: %q, %s", e.sig.last(), e.state(d).State)
+	}
+	_ = e.h.Notify(ctx, f, "**What** x", false)
+	e.h.OnMessage(ctx, signal.Message{Text: "cancel", Quoted: e.state(f).Sent[0]})
+	if e.state(f).State != Done || e.state(d).State != Running {
+		t.Fatalf("quoted cancel: f %s, d %s", e.state(f).State, e.state(d).State)
 	}
 }
 
@@ -362,13 +462,13 @@ func TestSpaced(t *testing.T) {
 }
 
 func TestWorkspaceName(t *testing.T) {
-	k := testKinds(t)["oncall"]
-	n1, m1 := k.workspace("http://axh:8080", "1")
-	n2, _ := k.workspace("http://axh:8080", "2")
+	k := testAgent(t)
+	n1, m1 := k.workspace("http://asre:8080", "1")
+	n2, _ := k.workspace("http://asre:8080", "2")
 	if n1 == n2 {
 		t.Fatal("a new version must give a new workspace")
 	}
-	if !strings.Contains(string(m1), "name: "+n1) || !strings.Contains(string(m1), "http://axh:8080/bin/axh?v=1") {
+	if !strings.Contains(string(m1), "name: "+n1) || !strings.Contains(string(m1), "http://asre:8080/bin/asre?v=1") {
 		t.Fatalf("manifest: %s", m1)
 	}
 }
@@ -447,20 +547,20 @@ func TestCleanup(t *testing.T) {
 	a := submit(t, e.h, "a")
 	_ = e.h.step(ctx)
 	current := e.state(a).Workspace
-	e.ax.workspaces = []string{current, "oncall-0123456789", "oncall-other", "code-0123456789"}
-	// an AX task axh created but no longer tracks, and one it never created
+	e.ax.workspaces = []string{current, "asre-0123456789", "asre-other", "oncall-0123456789"}
+	// an AX task asre created but no longer tracks, and one it never created
 	e.ax.created = append(e.ax.created,
-		axapi.TaskSpec{Name: "orphan", Labels: map[string]string{"axh-kind": "oncall"}},
+		axapi.TaskSpec{Name: "orphan", Labels: map[string]string{"asre-task": "true"}},
 		axapi.TaskSpec{Name: "someone-elses"})
 	e.h.lastCleanup = time.Time{}
 	_ = e.h.step(ctx)
 	calls := strings.Join(e.ax.calls, "\n")
-	for _, want := range []string{"delete workspace oncall-0123456789", "delete orphan"} {
+	for _, want := range []string{"delete workspace asre-0123456789", "delete orphan"} {
 		if !strings.Contains(calls, want) {
 			t.Errorf("missing %q in\n%s", want, calls)
 		}
 	}
-	for _, not := range []string{"delete workspace " + current, "oncall-other", "code-0123456789", "someone-elses", "delete " + a} {
+	for _, not := range []string{"delete workspace " + current, "asre-other", "oncall-0123456789", "someone-elses", "delete " + a} {
 		if strings.Contains(calls, not) {
 			t.Errorf("unexpected %q in\n%s", not, calls)
 		}
@@ -469,22 +569,18 @@ func TestCleanup(t *testing.T) {
 
 func TestRepoFor(t *testing.T) {
 	e := newEnv(t)
-	k := e.kinds["oncall"]
-	if r, err := e.h.repoFor(k, ""); err != nil || r != "dr00tb/kubernetes" {
-		t.Fatalf("default: %q %v", r, err)
-	}
-	if _, err := e.h.repoFor(k, "dr00tb/other"); err == nil {
-		t.Fatal("a kind without repos accepted another repository")
-	}
-	k.Repos = []string{"dr00tb/a", "dr00tb/b"}
-	if r, _ := e.h.repoFor(k, ""); r != "dr00tb/a" {
+	if r, _ := e.h.repoFor(""); r != "dr00tb/a" {
 		t.Fatalf("first repo: %q", r)
 	}
-	if r, err := e.h.repoFor(k, "dr00tb/b"); err != nil || r != "dr00tb/b" {
+	if r, err := e.h.repoFor("dr00tb/b"); err != nil || r != "dr00tb/b" {
 		t.Fatalf("allowed repo: %q %v", r, err)
 	}
-	if _, err := e.h.repoFor(k, "dr00tb/c"); err == nil {
-		t.Fatal("accepted a repository the kind does not list")
+	if _, err := e.h.repoFor("dr00tb/c"); err == nil {
+		t.Fatal("accepted a repository the agent does not list")
+	}
+	e.agent.Repos = nil
+	if r, err := e.h.repoFor(""); err != nil || r != "" {
+		t.Fatalf("no repositories: %q %v", r, err)
 	}
 }
 

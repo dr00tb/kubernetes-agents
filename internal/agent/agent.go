@@ -1,5 +1,5 @@
-// Package agent is `axh agent`: the commands an agent runs inside its sandbox
-// to talk to the harness, and the loop that runs the agent itself.
+// Package agent is `asre agent`: the commands an agent runs inside its sandbox
+// to talk to asre, and the loop that runs the agent itself.
 package agent
 
 import (
@@ -19,9 +19,10 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-const usage = `usage: axh agent <command>
+const usage = `usage: asre agent <command>
 
   notify "<message>"                       message the owner; nothing to decide
   ask "<message>"                          message the owner; needs an answer
@@ -32,35 +33,35 @@ const usage = `usage: axh agent <command>
   loop                                     run the agent (the task's command)
 `
 
-// Env holds what the harness passes to every task.
+// Env holds what asre passes to every task.
 type Env struct {
 	URL, Token, Owner, Workspace string
 	HTTP                         *http.Client
 }
 
 func envFromOS() *Env {
-	ws := os.Getenv("AXH_WORKSPACE")
+	ws := os.Getenv("ASRE_WORKSPACE")
 	if ws == "" {
 		ws = "/workspace"
 	}
 	return &Env{
-		URL:       os.Getenv("AXH_URL"),
-		Token:     os.Getenv("AXH_TASK_TOKEN"),
-		Owner:     os.Getenv("AXH_OWNER"),
+		URL:       os.Getenv("ASRE_URL"),
+		Token:     os.Getenv("ASRE_TASK_TOKEN"),
+		Owner:     os.Getenv("ASRE_OWNER"),
 		Workspace: ws,
 		HTTP:      &http.Client{Timeout: 120 * time.Second},
 	}
 }
 
-// Main runs `axh agent <args>` and returns the exit code.
+// Main runs `asre agent <args>` and returns the exit code.
 func Main(args []string) int {
-	e := envFromOS()
-	if e.URL == "" || e.Token == "" {
-		fmt.Fprintln(os.Stderr, "AXH_URL and AXH_TASK_TOKEN must be set; axh agent runs inside a task")
-		return 2
-	}
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
+		return 2
+	}
+	e := envFromOS()
+	if e.URL == "" || e.Token == "" {
+		fmt.Fprintln(os.Stderr, "ASRE_URL and ASRE_TASK_TOKEN must be set; asre agent runs inside a task")
 		return 2
 	}
 	var err error
@@ -188,10 +189,10 @@ func (e *Env) repo() error {
 	if err := git(dir, "add", "-A"); err != nil {
 		return err
 	}
-	if err := git(dir, "-c", "user.name=axh", "-c", "user.email=axh@localhost", "commit", "-qm", "main "+sha); err != nil {
+	if err := git(dir, "-c", "user.name=asre", "-c", "user.email=asre@localhost", "commit", "-qm", "main "+sha); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".git", "axh-base"), []byte(sha), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, ".git", "asre-base"), []byte(sha), 0o644); err != nil {
 		return err
 	}
 	fmt.Printf("main at %s is in %s\n", sha, dir)
@@ -262,25 +263,24 @@ func git(dir string, args ...string) error {
 
 func (e *Env) pullRequest(title, body string) error {
 	dir := e.repoDir()
-	base, err := os.ReadFile(filepath.Join(dir, ".git", "axh-base"))
+	base, err := os.ReadFile(filepath.Join(dir, ".git", "asre-base"))
 	if err != nil {
-		return errors.New("run `axh agent repo` first")
+		return errors.New("run `asre agent repo` first")
 	}
 	if err := git(dir, "add", "-A"); err != nil {
 		return err
 	}
-	cmd := exec.Command("git", "diff", "--cached", "--name-status", "--no-renames", "HEAD")
+	// -z: NUL-separated status and path pairs, with paths as they are on disk
+	cmd := exec.Command("git", "diff", "--cached", "--name-status", "--no-renames", "-z", "HEAD")
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("git diff: %w", err)
 	}
+	fields := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
 	files := map[string]*string{}
-	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
-		status, path, ok := strings.Cut(line, "\t")
-		if !ok {
-			continue
-		}
+	for i := 0; i+1 < len(fields); i += 2 {
+		status, path := fields[i], fields[i+1]
 		if status == "D" {
 			files[path] = nil
 			continue
@@ -288,6 +288,10 @@ func (e *Env) pullRequest(title, body string) error {
 		b, err := os.ReadFile(filepath.Join(dir, path))
 		if err != nil {
 			return err
+		}
+		// the change travels as JSON, which would silently mangle anything else
+		if !utf8.Valid(b) {
+			return fmt.Errorf("%s is not UTF-8 text; pull requests cannot carry binary files", path)
 		}
 		s := string(b)
 		files[path] = &s
@@ -411,34 +415,30 @@ func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	if err := e.call(http.MethodGet, "turn", nil, &turn); err == nil && turn.Sent {
 		return
 	}
-	var text string
+	// asre shortens a fallback to its message limit
+	text := truncate(strings.TrimSpace(stdout.String()), 4000)
 	if runErr != nil {
 		tail, _ := os.ReadFile(filepath.Join(dir, "errors.log"))
 		if len(tail) > 250 {
 			tail = tail[len(tail)-250:]
 		}
-		text = fmt.Sprintf("**What** The agent stopped with an error (%v).\n**Why** %s", runErr, bytes.TrimSpace(tail))
-	} else {
-		text = truncate(strings.TrimSpace(stdout.String()), 440)
+		text = fmt.Sprintf("**What** The agent stopped with an error (%v).\n**Why** %s", runErr, bytes.TrimSpace(bytes.ToValidUTF8(tail, nil)))
 	}
-	if text == "" {
-		text = "**What** The agent finished without a reply."
-	}
-	if err := e.message("notify", map[string]any{"text": text}); err != nil {
+	if err := e.message("notify", map[string]any{"text": text, "fallback": true}); err != nil {
 		fmt.Fprintln(os.Stderr, "fallback notify failed:", err)
 	}
 }
 
-// mcpConfigs returns the MCP config files for Claude Code: axh's own tools,
+// mcpConfigs returns the MCP config files for Claude Code: asre's own tools,
 // authenticated with this task's token (a Workspace's MCP servers cannot carry
 // per-task headers), and the Workspace's MCP servers, which AX writes to
 // AX_MCP_CONFIG_FILE.
 func (e *Env) mcpConfigs(dir string) []string {
 	var files []string
 	own, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		"axh": map[string]any{"type": "http", "url": e.URL + "/mcp", "headers": map[string]string{"X-Task-Token": e.Token}},
+		"asre": map[string]any{"type": "http", "url": e.URL + "/mcp", "headers": map[string]string{"X-Task-Token": e.Token}},
 	}})
-	f := filepath.Join(dir, "axh-mcp.json")
+	f := filepath.Join(dir, "asre-mcp.json")
 	if err := os.WriteFile(f, own, 0o600); err == nil {
 		files = append(files, f)
 	}

@@ -1,5 +1,5 @@
 // Package kube carries out approved actions against the Kubernetes API with
-// the harness's own service account. Sandboxes never hold this credential.
+// asre's own service account. Sandboxes never hold this credential.
 package kube
 
 import (

@@ -1,93 +1,103 @@
-# axh
+# asre
 
-An agent harness on [AX](https://github.com/google/ax). It runs coding agents
-in AX sandboxes and keeps the owner in the loop over Signal: agents report and
-ask questions, the owner replies from their phone, and anything with side
-effects (restarting a workload, opening a pull request) goes through axh, which
-holds the credentials the sandboxes never see.
+An SRE agent on [AX](https://github.com/google/ax). When an alert fires, asre
+starts an agent in an AX sandbox to investigate it and keeps the owner in the
+loop over Signal: the agent reports what it found and asks when it needs a
+decision, and the owner replies from their phone. Anything with side effects
+(restarting a workload, opening a pull request with the fix) goes through
+asre, which holds the credentials the sandboxes never see.
 
 ```
-Alertmanager ─┐                        ┌─> Signal (owner)
-axh run ──────┼─> axh serve ─gRPC─> ax-server ─> task sandbox
-              │      ^  │                         │
-              │      │  └─ GitHub, Kubernetes     │ axh agent notify|ask|propose-restart|
-              │      └──────────────────────────────┘           repo|pull-request|loop
+Alertmanager ─┐                          ┌─> Signal (owner)
+asre run ─────┼─> asre serve ─gRPC─> ax-server ─> task sandbox
+              │      ^  │                           │
+              │      │  └─ GitHub, Kubernetes       │ asre agent notify|ask|propose-restart|
+              │      └──────────────────────────────┘            repo|pull-request|loop
 ```
 
 ## What it does
 
+- **Alerts become investigations.** Each firing Alertmanager alert gets one
+  task, started within seconds: workspaces are built ahead of time. An alert
+  is investigated once until it resolves, and a task still waiting for an
+  answer when its alert resolves is closed.
 - **Tasks that wait.** A task that asks a question is suspended, costing
   nothing, and resumed when the owner replies. Replies quoting a message reach
   that message's task.
-- **Approvals.** An agent can propose an action; it runs only when the owner
-  approves it on Signal, with axh's credentials. (Restarts only, for now.)
-- **Pull requests.** An agent edits a copy of the repository and axh opens or
+- **Approvals.** An agent can propose restarting a workload; it happens only
+  when the owner approves on Signal, with asre's credentials. The reply has to
+  be an approval and nothing else (`yes`, `ok, go ahead`, 👍): anything more
+  goes back to the agent as instructions.
+- **Pull requests.** An agent edits a copy of the repository and asre opens or
   updates the task's pull request, limited to configured paths.
 - **Limits.** At most `MAX_RUNNING` sandboxes at once and `MAX_TASKS_PER_HOUR`
-  new tasks; an alert is investigated once until it resolves.
+  new tasks.
 - **Reconciliation.** A task whose sandbox crashed, vanished or stopped
   mid-turn, or that idles past `RUN_TIMEOUT`, is closed with a message instead
   of holding a slot. Unused workspaces and untracked tasks are deleted hourly.
 - **Tools over MCP.** The agent's `notify`, `ask` and `propose_restart` are MCP
-  tools at `/mcp`; `axh agent loop` registers them with Claude Code alongside
+  tools at `/mcp`; `asre agent loop` registers them with Claude Code alongside
   the Workspace's own MCP servers.
-- **Kinds.** Each kind of task has its own workspace (image, files, setup),
-  gateway (what it can reach) and command.
+- **Cancel.** Reply `cancel` on Signal, quoting one of the task's messages
+  (no quote needed when it is the only task), or run `asre cancel <task>`:
+  the sandbox is deleted, whatever it was doing.
 
 ## Commands
 
 ```
-axh serve                          the harness, in the cluster
-axh agent <command>                inside a sandbox; workspaces download it from axh
-axh run [-kind k] [-repo o/r] goal start a task          (AXH_SERVER, AXH_ADMIN_TOKEN)
-axh tasks                          list tasks
+asre serve                     the server, in the cluster
+asre agent <command>           inside a sandbox; the workspace downloads it from asre
+asre run [-repo o/r] "<goal>"  start a task     (ASRE_SERVER, ASRE_ADMIN_TOKEN)
+asre tasks                     list tasks
+asre cancel <task>             stop a task and delete its sandbox
 ```
 
-## Kinds
+## The agent
 
-`CONFIG_DIR` (default `/config`) has one directory per kind:
+`CONFIG_DIR` (default `/config`) describes the agent:
 
 ```
-oncall/
-  kind.yaml        gateway, command, env, agent name, PR branch prefix
-  workspace.yaml   AX Workspace; WORKSPACE_NAME, AXH_URL and AXH_VERSION are substituted
-  *.yaml           AX Gateways, applied as they are
+agent.yaml       gateway, command, env, repositories, pull request limits
+workspace.yaml   AX Workspace; WORKSPACE_NAME, ASRE_URL and ASRE_VERSION are substituted
+*.yaml           AX Gateways, applied as they are
 ```
 
 ```yaml
-# kind.yaml
-gateway: oncall-agent
-agent: on-call agent
+# agent.yaml
+name: on-call agent             # in pull request footers
+gateway: asre-oncall
+command: [/workspace/bin/asre, agent, loop]
+repos: [dr00tb/kubernetes]      # first is the default; none: no repository, no pull requests
 branchPrefix: oncall/
-command: [/workspace/bin/axh, agent, loop]
-repos: [dr00tb/kubernetes]      # first is the default; empty: GITHUB_REPO
-prPaths: [apps/, system/]       # unset: PR_PATH_PREFIXES; []: anything outside .github/
+prPaths: [apps/, system/]       # none: anything outside .github/
 prNote: Merging deploys it through ArgoCD.
 env:
   CLAUDE_CODE_OAUTH_TOKEN: sk-ant-oat01-placeholder   # the gateway swaps in the real one
   CLAUDE_CONFIG_DIR: /workspace/.claude
 ```
 
-A workspace gets axh in its setup:
+The workspace gets asre in its setup:
 
 ```yaml
 commands:
-- mkdir -p bin && curl -fsSL -o bin/axh "AXH_URL/bin/axh?v=AXH_VERSION" && chmod +x bin/axh
+- mkdir -p bin && curl -fsSL -o bin/asre "ASRE_URL/bin/asre?v=ASRE_VERSION" && chmod +x bin/asre
 ```
 
-A Workspace is immutable, so its name is the kind plus a hash of the rendered
-manifest. Changing the file, or upgrading axh, creates a new one.
+A Workspace is immutable, so its name is `asre-` plus a hash of the rendered
+manifest. Changing the file, or upgrading asre, creates a new one; asre builds
+it when it starts and deletes the old one once no task uses it.
 
 ## HTTP API
 
 | Path | Caller | |
 |---|---|---|
-| `POST /alertmanager[/{kind}]` | Alertmanager | one task per firing alert; `oncall` without a kind |
-| `GET, POST /api/tasks` | owner | `Authorization: Bearer $AXH_ADMIN_TOKEN` |
+| `POST /alertmanager` | Alertmanager | one task per firing alert |
+| `GET, POST /api/tasks`, `DELETE /api/tasks/{name}` | owner | list, start, cancel; `Authorization: Bearer $ASRE_ADMIN_TOKEN` |
 | `/mcp` | sandboxes | MCP tools, `X-Task-Token` |
-| `/task/*` | sandboxes | `X-Task-Token`; `axh agent` and the agent loop |
-| `GET /bin/axh` | workspace setup | this binary |
-| `GET /healthz`, `GET /status` | | |
+| `/task/*` | sandboxes | `X-Task-Token`; `asre agent` and the agent loop |
+| `GET /bin/asre` | workspace setup | this binary |
+| `GET /status` | owner | the workspace and every task with its last messages; same token |
+| `GET /healthz` | probes | version and workspace |
 
 ## Configuration
 
@@ -97,31 +107,31 @@ Environment variables, with defaults:
 |---|---|
 | `AX_SERVER` | `http://ax-server.ax-system.svc.cluster.local:8080` |
 | `ATESPACE` | `ax-agents` |
-| `SELF_URL` | `http://axh.axh.svc.cluster.local:8080` |
-| `DB_PATH` | `/state/axh.db` (SQLite) |
-| `MAX_RUNNING`, `MAX_TASKS_PER_HOUR` | `2`, `6` |
+| `SELF_URL` | `http://asre.asre.svc.cluster.local:8080` |
+| `DB_PATH` | `/state/asre.db` (SQLite) |
+| `MAX_RUNNING`, `MAX_TASKS_PER_HOUR` | `2`, `6`; at least 1 |
 | `DONE_TTL`, `AWAITING_TTL`, `REINVESTIGATE_AFTER` | `48h`, `168h`, `168h` |
 | `RUN_TIMEOUT` | `45m` with no activity stops a running task |
 | `MAX_MESSAGE_CHARS` | `450` |
 | `OWNER_NAME` | `the owner` |
-| `AXH_ADMIN_TOKEN` | unset: `/api` refuses every request |
+| `ASRE_ADMIN_TOKEN` | unset: `/api` refuses every request |
 | `SIGNAL_URL`, `SIGNAL_RPC_ADDR` | signal-cli REST API and daemon JSON-RPC relay |
 | `SIGNAL_BOT_ACI`, `SIGNAL_ME_ACI` | required |
-| `GITHUB_REPO`, `GITHUB_TOKEN`, `PR_PATH_PREFIXES` | `dr00tb/kubernetes`, unset (PRs off), `apps/,system/` |
+| `GITHUB_TOKEN` | unset: no repository access, no pull requests |
 | `PROTECTED_NAMESPACES` | `kube-system,longhorn-system` |
 | `TASK_DEBUG` | `false`: `true` allows `ax ssh` into tasks |
 
 ## Releases
 
 See [CHANGELOG.md](CHANGELOG.md). Add the version's section, then push a
-`vX.Y.Z` tag: the release workflow publishes `ghcr.io/dr00tb/axh:X.Y.Z` and a
+`vX.Y.Z` tag: the release workflow publishes `ghcr.io/dr00tb/asre:X.Y.Z` and a
 GitHub release with that section as its notes.
 
 ## Development
 
 ```
 go test -race ./...
-CGO_ENABLED=0 go build ./cmd/axh
+CGO_ENABLED=0 go build ./cmd/asre
 ```
 
-The AX client package is alpha; axh pins its version in `go.mod`.
+The AX client package is alpha; asre pins its version in `go.mod`.

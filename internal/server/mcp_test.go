@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dr00tb/axh/internal/axapi"
-	"github.com/dr00tb/axh/internal/config"
-	"github.com/dr00tb/axh/internal/harness"
-	"github.com/dr00tb/axh/internal/kube"
-	"github.com/dr00tb/axh/internal/store"
+	"github.com/dr00tb/asre/internal/axapi"
+	"github.com/dr00tb/asre/internal/config"
+	"github.com/dr00tb/asre/internal/harness"
+	"github.com/dr00tb/asre/internal/kube"
+	"github.com/dr00tb/asre/internal/store"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -55,11 +55,10 @@ func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestMCPTools(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "oncall")
-	_ = os.MkdirAll(dir, 0o755)
-	_ = os.WriteFile(filepath.Join(dir, "kind.yaml"), []byte("gateway: g\ncommand: [x]\n"), 0o644)
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "agent.yaml"), []byte("gateway: g\ncommand: [x]\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "workspace.yaml"), []byte("metadata:\n  name: WORKSPACE_NAME\n"), 0o644)
-	kinds, err := harness.LoadKinds(filepath.Dir(dir))
+	agent, err := harness.LoadAgent(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,12 +70,12 @@ func TestMCPTools(t *testing.T) {
 	cfg := &config.Config{MaxRunning: 1, MaxTasksPerHour: 6, MaxMessageChars: 450, Reinvestigate: time.Hour,
 		DoneTTL: time.Hour, AwaitingTTL: time.Hour, RunTimeout: time.Hour, ProtectedNamespace: map[string]bool{"kube-system": true}}
 	out := &sink{}
-	h, err := harness.New(cfg, nopAX{}, st, out, nopActor{}, nil, kinds)
+	h, err := harness.New(cfg, nopAX{}, st, out, nopActor{}, nil, agent)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	name, err := h.Submit(ctx, harness.NewTask{Kind: "oncall", Title: "Demo", Goal: "g"})
+	name, err := h.Submit(ctx, harness.NewTask{Title: "Demo", Goal: "g"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,6 +88,11 @@ func TestMCPTools(t *testing.T) {
 
 	srv := httptest.NewServer((&Server{H: h, Version: "test"}).Handler())
 	defer srv.Close()
+
+	// the task list is the owner's
+	if resp, err := http.Get(srv.URL + "/status"); err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("/status without the admin token: %v %v", resp, err)
+	}
 
 	// a request without a valid token never reaches MCP
 	resp, err := http.Post(srv.URL+"/mcp", "application/json", strings.NewReader("{}"))

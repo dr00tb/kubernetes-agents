@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dr00tb/axh/internal/harness"
+	"github.com/dr00tb/asre/internal/harness"
 )
 
-// Payload is the part of an Alertmanager webhook body axh reads.
+// Payload is the part of an Alertmanager webhook body asre reads.
 type Payload struct {
 	Alerts []Alert `json:"alerts"`
 }
@@ -28,15 +28,15 @@ type Alert struct {
 	Fingerprint  string            `json:"fingerprint"`
 }
 
-// Submitter is the part of the harness alerts need.
+// Submitter is the part of asre's task engine alerts need.
 type Submitter interface {
 	Submit(ctx context.Context, n harness.NewTask) (string, error)
 	SourceResolved(ctx context.Context, source string)
 }
 
-// Handle starts a task of the given kind for every firing alert not already
-// being handled, and reports resolved ones.
-func Handle(ctx context.Context, h Submitter, kind string, p Payload) {
+// Handle starts a task for every firing alert not already being handled, and
+// reports resolved ones.
+func Handle(ctx context.Context, h Submitter, p Payload) {
 	for _, a := range p.Alerts {
 		if a.Fingerprint == "" {
 			continue
@@ -48,7 +48,6 @@ func Handle(ctx context.Context, h Submitter, kind string, p Payload) {
 		}
 		name := alertName(a)
 		_, err := h.Submit(ctx, harness.NewTask{
-			Kind:   kind,
 			Title:  name,
 			Goal:   Goal(a),
 			Source: source,
@@ -76,19 +75,7 @@ func TaskName(alertname, fingerprint string, now time.Time) string {
 	if len(fp) > 8 {
 		fp = fp[:8]
 	}
-	s := strings.Trim(strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
-			return r
-		}
-		return '-'
-	}, strings.ToLower(alertname)), "-")
-	for strings.Contains(s, "--") {
-		s = strings.ReplaceAll(s, "--", "-")
-	}
-	if len(s) > 30 {
-		s = strings.TrimRight(s[:30], "-")
-	}
-	return fmt.Sprintf("alert-%s-%s-%05d", s, fp, now.Unix()%100000)
+	return fmt.Sprintf("alert-%s-%s-%05d", harness.Slug(alertname, 30), fp, now.Unix()%100000)
 }
 
 // Goal is the agent's first prompt: the alert as text.
