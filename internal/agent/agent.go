@@ -26,8 +26,8 @@ const usage = `usage: asre agent <command>
 
   notify "<message>"                       message the owner; nothing to decide
   ask "<message>"                          message the owner; needs an answer
-  propose-restart <ns> <kind>/<name> "<message>"
-                                           propose a restart the owner can approve
+  propose <action> '<json>' "<message>"    propose an action the owner can approve, e.g.
+                                           propose restart '{"namespace":"shop","kind":"deployment","name":"api"}' "..."
   repo                                     fresh copy of the repository in /workspace/repo
   pull-request "<title>" "<description>"   open or update this task's pull request
   loop                                     run the agent (the task's command)
@@ -36,6 +36,7 @@ const usage = `usage: asre agent <command>
 // Env holds what asre passes to every task.
 type Env struct {
 	URL, Token, Owner, Workspace string
+	TurnTimeout                  time.Duration // how long one turn of the agent may take
 	HTTP                         *http.Client
 }
 
@@ -44,12 +45,17 @@ func envFromOS() *Env {
 	if ws == "" {
 		ws = "/workspace"
 	}
+	turn, err := time.ParseDuration(os.Getenv("ASRE_TURN_TIMEOUT"))
+	if err != nil || turn <= 0 {
+		turn = 30 * time.Minute
+	}
 	return &Env{
-		URL:       os.Getenv("ASRE_URL"),
-		Token:     os.Getenv("ASRE_TASK_TOKEN"),
-		Owner:     os.Getenv("ASRE_OWNER"),
-		Workspace: ws,
-		HTTP:      &http.Client{Timeout: 120 * time.Second},
+		TurnTimeout: turn,
+		URL:         os.Getenv("ASRE_URL"),
+		Token:       os.Getenv("ASRE_TASK_TOKEN"),
+		Owner:       os.Getenv("ASRE_OWNER"),
+		Workspace:   ws,
+		HTTP:        &http.Client{Timeout: 120 * time.Second},
 	}
 }
 
@@ -72,19 +78,18 @@ func Main(args []string) int {
 			break
 		}
 		err = e.message(cmd, map[string]any{"text": strings.Join(rest, " ")})
-	case "propose-restart":
+	case "propose":
 		if len(rest) < 3 {
 			err = errUsage
 			break
 		}
-		kind, name, ok := strings.Cut(rest[1], "/")
-		if !ok {
-			err = errUsage
+		body := map[string]any{}
+		if json.Unmarshal([]byte(rest[1]), &body) != nil {
+			err = fmt.Errorf("the parameters must be a JSON object, got %q", rest[1])
 			break
 		}
-		err = e.message("propose", map[string]any{
-			"action": "restart", "namespace": rest[0], "kind": kind, "name": name, "text": strings.Join(rest[2:], " "),
-		})
+		body["action"], body["text"] = rest[0], strings.Join(rest[2:], " ")
+		err = e.message("propose", body)
 	case "repo":
 		err = e.repo()
 	case "pull-request":
@@ -390,7 +395,7 @@ func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	if err := e.call(http.MethodPost, "turn-start", map[string]any{}, nil); err != nil {
 		fmt.Fprintln(os.Stderr, "turn-start:", err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, e.TurnTimeout)
 	defer cancel()
 	args := []string{"-p", prompt, sessionFlag, session, "--dangerously-skip-permissions"}
 	if cfgs := e.mcpConfigs(dir); len(cfgs) > 0 {

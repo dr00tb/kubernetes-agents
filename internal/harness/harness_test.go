@@ -2,7 +2,9 @@ package harness
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,7 +15,6 @@ import (
 
 	"github.com/dr00tb/asre/internal/axapi"
 	"github.com/dr00tb/asre/internal/config"
-	"github.com/dr00tb/asre/internal/kube"
 	"github.com/dr00tb/asre/internal/signal"
 	"github.com/dr00tb/asre/internal/store"
 )
@@ -99,11 +100,28 @@ func (f *fakeSignal) last() string {
 	return f.sent[len(f.sent)-1]
 }
 
-type fakeActor struct{ ran []kube.Action }
+type restart struct {
+	Namespace string `json:"namespace"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+}
 
-func (f *fakeActor) Run(ctx context.Context, a kube.Action) (string, error) {
-	f.ran = append(f.ran, a)
-	return "deleted 1 pod(s): web-1", nil
+// fakeActor provides a restart action that records what it was asked to run.
+type fakeActor struct{ ran []restart }
+
+func (f *fakeActor) action() Action {
+	return NewAction("restart", "Propose restarting a workload.",
+		func(r *restart) (string, error) {
+			r.Kind = strings.ToLower(r.Kind)
+			if r.Namespace == "kube-system" {
+				return "", errors.New("namespace kube-system is protected")
+			}
+			return fmt.Sprintf("restart %s `%s/%s`", r.Kind, r.Namespace, r.Name), nil
+		},
+		func(ctx context.Context, r restart) (string, error) {
+			f.ran = append(f.ran, r)
+			return "a rolling restart has started", nil
+		})
 }
 
 type env struct {
@@ -160,7 +178,7 @@ func (e *env) reopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	h, err := New(e.cfg, e.ax, st, e.sig, e.actor, nil, e.agent)
+	h, err := New(e.cfg, e.ax, st, e.sig, nil, e.agent, e.actor.action())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,8 +304,8 @@ func TestQuotedReplyAndApproval(t *testing.T) {
 	e.cfg.MaxRunning = 2
 	_ = e.h.step(ctx)
 
-	act := kube.Action{Type: "restart", Kind: "Deployment", Namespace: "shop", Name: "api"}
-	if err := e.h.Propose(ctx, a, act, "**What** api uses an old token"); err != nil {
+	act := json.RawMessage(`{"kind": "Deployment", "namespace": "shop", "name": "api"}`)
+	if err := e.h.Propose(ctx, a, "restart", act, "**What** api uses an old token"); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(e.sig.last(), "**Proposed** restart deployment `shop/api`") {
@@ -297,17 +315,17 @@ func TestQuotedReplyAndApproval(t *testing.T) {
 	// b asked more recently, but the reply quotes a's message
 	_ = e.h.Notify(ctx, b, "**Choose** 1) x", true)
 	e.h.OnMessage(ctx, signal.Message{Text: "yes", Quoted: quoted})
-	if len(e.actor.ran) != 1 || e.actor.ran[0].Name != "api" {
+	if len(e.actor.ran) != 1 || e.actor.ran[0] != (restart{Namespace: "shop", Kind: "deployment", Name: "api"}) {
 		t.Fatalf("approved action not run: %+v", e.actor.ran)
 	}
 	inbox := e.h.Inbox(a)
-	if len(inbox) != 1 || !strings.Contains(inbox[0], "Adam approved your proposal") {
+	if len(inbox) != 1 || !strings.Contains(inbox[0], "Adam approved your proposal and it was carried out: restart deployment `shop/api`; a rolling restart has started") {
 		t.Fatalf("inbox: %q", inbox)
 	}
 
 	// an approval with a condition attached is not an approval
 	for _, text := range []string{"ok but wait until tonight", "go away", "yesterday", "yes and restart web too"} {
-		_ = e.h.Propose(ctx, a, act, "**What** again")
+		_ = e.h.Propose(ctx, a, "restart", act, "**What** again")
 		e.h.OnMessage(ctx, signal.Message{Text: text})
 		if len(e.actor.ran) != 1 {
 			t.Fatalf("%q was taken as an approval", text)
@@ -315,7 +333,7 @@ func TestQuotedReplyAndApproval(t *testing.T) {
 		e.h.Inbox(a)
 	}
 	for i, text := range []string{"👍", "Yes, go ahead.", " ok do it!"} {
-		_ = e.h.Propose(ctx, a, act, "**What** again")
+		_ = e.h.Propose(ctx, a, "restart", act, "**What** again")
 		e.h.OnMessage(ctx, signal.Message{Text: text})
 		if len(e.actor.ran) != 2+i {
 			t.Fatalf("%q was not taken as an approval", text)
@@ -325,7 +343,7 @@ func TestQuotedReplyAndApproval(t *testing.T) {
 	ran := len(e.actor.ran)
 
 	// a refusal runs nothing
-	_ = e.h.Propose(ctx, a, act, "**What** again")
+	_ = e.h.Propose(ctx, a, "restart", act, "**What** again")
 	sent := e.state(a).Sent
 	e.h.OnMessage(ctx, signal.Message{Text: "no, check the cache first", Quoted: sent[len(sent)-1]})
 	if len(e.actor.ran) != ran {
@@ -483,9 +501,12 @@ func TestProposeValidation(t *testing.T) {
 	e := newEnv(t)
 	a := submit(t, e.h, "a")
 	var ue *UserError
-	err := e.h.Propose(ctx, a, kube.Action{Type: "restart", Kind: "deployment", Namespace: "kube-system", Name: "coredns"}, "x")
+	err := e.h.Propose(ctx, a, "restart", json.RawMessage(`{"kind": "deployment", "namespace": "kube-system", "name": "coredns"}`), "x")
 	if !errors.As(err, &ue) {
 		t.Fatalf("protected namespace: got %v", err)
+	}
+	if err := e.h.Propose(ctx, a, "reboot", json.RawMessage(`{}`), "x"); !errors.As(err, &ue) {
+		t.Fatalf("unknown action: got %v", err)
 	}
 	if err := e.h.Notify(ctx, a, strings.Repeat("x", 451), false); !errors.As(err, &ue) {
 		t.Fatalf("long message: got %v", err)

@@ -1,5 +1,5 @@
-// Package kube carries out approved actions against the Kubernetes API with
-// asre's own service account. Sandboxes never hold this credential.
+// Package kube provides the actions that change the cluster, carried out
+// against the Kubernetes API with asre's own service account. Sandboxes never hold this credential.
 package kube
 
 import (
@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/dr00tb/asre/internal/harness"
 )
 
 const saDir = "/var/run/secrets/kubernetes.io/serviceaccount"
@@ -27,34 +30,40 @@ var workloadKinds = map[string]string{
 
 var dnsName = regexp.MustCompile(`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`)
 
-// Action is something an agent proposes and the owner approves.
-type Action struct {
-	Type      string `json:"action"`
-	Kind      string `json:"kind"`
-	Namespace string `json:"namespace"`
-	Name      string `json:"name"`
+// Restart names a workload to restart.
+type Restart struct {
+	Namespace string `json:"namespace" jsonschema:"namespace of the workload"`
+	Kind      string `json:"kind" jsonschema:"deployment, statefulset or daemonset"`
+	Name      string `json:"name" jsonschema:"name of the workload"`
 }
 
-func (a Action) String() string {
-	return fmt.Sprintf("%s %s %s/%s", a.Type, a.Kind, a.Namespace, a.Name)
-}
-
-// Validate normalises a and checks that it can be carried out.
-func (a *Action) Validate(protected map[string]bool) error {
-	a.Kind = strings.ToLower(a.Kind)
-	if a.Type != "restart" {
-		return fmt.Errorf("only the action 'restart' is supported")
+// validate normalises r and checks that it can be carried out.
+func (r *Restart) validate(protected map[string]bool) error {
+	r.Kind = strings.ToLower(r.Kind)
+	if _, ok := workloadKinds[r.Kind]; !ok {
+		return errors.New("kind must be deployment, statefulset or daemonset")
 	}
-	if _, ok := workloadKinds[a.Kind]; !ok {
-		return fmt.Errorf("kind must be deployment, statefulset or daemonset")
+	if !dnsName.MatchString(r.Namespace) || !dnsName.MatchString(r.Name) {
+		return errors.New("invalid namespace or name")
 	}
-	if !dnsName.MatchString(a.Namespace) || !dnsName.MatchString(a.Name) {
-		return fmt.Errorf("invalid namespace or name")
-	}
-	if protected[a.Namespace] {
-		return fmt.Errorf("namespace %s is protected; restarts there are not allowed", a.Namespace)
+	if protected[r.Namespace] {
+		return fmt.Errorf("namespace %s is protected; restarts there are not allowed", r.Namespace)
 	}
 	return nil
+}
+
+// RestartAction is the action "restart": a rolling restart of a workload
+// outside the protected namespaces.
+func (c *Client) RestartAction(protected map[string]bool) harness.Action {
+	return harness.NewAction("restart",
+		"Propose restarting a workload.",
+		func(r *Restart) (string, error) {
+			if err := r.validate(protected); err != nil {
+				return "", err
+			}
+			return fmt.Sprintf("restart %s `%s/%s`", r.Kind, r.Namespace, r.Name), nil
+		},
+		c.restart)
 }
 
 // Client calls the Kubernetes API from inside the cluster.
@@ -110,11 +119,11 @@ func (c *Client) call(ctx context.Context, method, path string, body []byte, out
 	return json.NewDecoder(resp.Body).Decode(out)
 }
 
-// Run carries out a validated action. A restart is what `kubectl rollout
-// restart` does: it stamps the pod template, and the workload's controller
-// replaces the pods at the pace its update strategy sets, so a workload with
-// several replicas stays up. ArgoCD does not count the stamp as drift.
-func (c *Client) Run(ctx context.Context, a Action) (string, error) {
+// restart is what `kubectl rollout restart` does: it stamps the pod template,
+// and the workload's controller replaces the pods at the pace its update
+// strategy sets, so a workload with several replicas stays up. ArgoCD does
+// not count the stamp as drift.
+func (c *Client) restart(ctx context.Context, a Restart) (string, error) {
 	path := fmt.Sprintf("/apis/apps/v1/namespaces/%s/%s/%s", a.Namespace, workloadKinds[a.Kind], a.Name)
 	var obj struct {
 		Spec struct {

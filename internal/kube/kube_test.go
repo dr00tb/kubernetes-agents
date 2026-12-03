@@ -34,12 +34,15 @@ func TestRestart(t *testing.T) {
 	token := filepath.Join(t.TempDir(), "token")
 	_ = os.WriteFile(token, []byte("tok\n"), 0o600)
 	c := &Client{API: srv.URL, http: srv.Client(), tokenFile: token, now: func() time.Time { return time.Unix(1796300000, 0) }}
-	a := Action{Type: "restart", Kind: "StatefulSet", Namespace: "shop", Name: "db"}
-	if err := a.Validate(nil); err != nil {
+	a := Restart{Kind: "StatefulSet", Namespace: "shop", Name: "db"}
+	if err := a.validate(map[string]bool{"kube-system": true}); err != nil {
 		t.Fatal(err)
 	}
+	if err := (&Restart{Kind: "deployment", Namespace: "kube-system", Name: "coredns"}).validate(map[string]bool{"kube-system": true}); err == nil {
+		t.Fatal("a protected namespace was accepted")
+	}
 
-	got, err := c.Run(context.Background(), a)
+	got, err := c.restart(context.Background(), a)
 	if err != nil || !strings.Contains(got, "rollout status statefulset/db") {
 		t.Fatalf("%q %v", got, err)
 	}
@@ -50,7 +53,7 @@ func TestRestart(t *testing.T) {
 
 	// OnDelete: stamping the template would restart nothing
 	strategy, patched = "OnDelete", ""
-	if _, err := c.Run(context.Background(), a); err == nil || patched != "" {
+	if _, err := c.restart(context.Background(), a); err == nil || patched != "" {
 		t.Fatalf("OnDelete: err %v, patched %q", err, patched)
 	}
 }

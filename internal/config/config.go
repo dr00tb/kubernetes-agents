@@ -28,6 +28,7 @@ type Config struct {
 	AwaitingTTL     time.Duration // unanswered questions are dropped after this
 	Reinvestigate   time.Duration // a still-firing source is picked up again after this
 	RunTimeout      time.Duration // a running task with no activity for this long is stopped
+	TurnTimeout     time.Duration // how long one turn of the agent may take
 	MaxMessageChars int
 	OwnerName       string
 	AdminToken      string // bearer token for /api; the API is disabled without one
@@ -98,6 +99,7 @@ func FromEnv(version string) (*Config, error) {
 		{&c.AwaitingTTL, "AWAITING_TTL", "168h"},
 		{&c.Reinvestigate, "REINVESTIGATE_AFTER", "168h"},
 		{&c.RunTimeout, "RUN_TIMEOUT", "45m"},
+		{&c.TurnTimeout, "TURN_TIMEOUT", "30m"},
 	}
 	for _, d := range durs {
 		if *d.dst, err = time.ParseDuration(env(d.key, d.def)); err != nil {
