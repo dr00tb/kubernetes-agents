@@ -12,6 +12,8 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-03
+
 ### Added
 
 - `TURN_TIMEOUT` (default `30m`, as before) sets how long one turn of the
