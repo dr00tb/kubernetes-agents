@@ -336,20 +336,26 @@ func (h *Harness) Run(ctx context.Context) {
 
 // keepPreparing calls prepare until it succeeds. Building a workspace takes
 // minutes, so it happens here, ahead of the first task and off the worker's
-// path. The owner hears about the first failure: until it is fixed, tasks
-// stay queued.
+// path. Until it succeeds tasks stay queued, so the owner is told once it has
+// failed a few times in a row (a single failure is usually ax-server not
+// being reachable yet, right after a start) and again when it recovers.
 func (h *Harness) keepPreparing(ctx context.Context) {
-	for wait := 30 * time.Second; ; wait = min(2*wait, 10*time.Minute) {
+	const tellAfter = 3
+	wait := 30 * time.Second
+	for attempt := 1; ; attempt++ {
 		err := h.prepare(ctx)
 		if err == nil {
+			if attempt > tellAfter {
+				h.sendRaw(ctx, "🤖 The agent's workspace is ready now; waiting tasks are starting.")
+			}
 			h.kick()
 			return
 		}
 		if ctx.Err() != nil {
 			return
 		}
-		slog.Error("preparing workspace", "retry", wait, "err", err)
-		if wait == 30*time.Second {
+		slog.Error("preparing workspace", "attempt", attempt, "retry", wait.String(), "err", err)
+		if attempt == tellAfter {
 			h.sendRaw(ctx, fmt.Sprintf("🤖 The agent's workspace could not be prepared, so tasks are waiting. I keep trying.\n\n%s", truncate(err.Error(), 300)))
 		}
 		select {
@@ -357,6 +363,7 @@ func (h *Harness) keepPreparing(ctx context.Context) {
 			return
 		case <-time.After(wait):
 		}
+		wait = min(2*wait, 10*time.Minute)
 	}
 }
 

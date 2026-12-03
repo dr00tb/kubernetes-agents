@@ -12,6 +12,13 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+### Fixed
+
+- asre told the owner the workspace could not be prepared after a single
+  failed attempt, which happens on most starts while ax-server is not yet
+  reachable. It now waits for the third failure in a row, and says when the
+  workspace is ready after all.
+
 ## [0.3.0] - 2026-12-03
 
 axh is now **asre**: an SRE agent rather than a general agent harness. The
