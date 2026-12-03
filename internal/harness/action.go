@@ -112,3 +112,85 @@ func (h *Harness) carryOut(ctx context.Context, p *Proposal) (string, error) {
 	}
 	return a.run(ctx, p.Params)
 }
+
+// Tool is something an agent can do without asking the owner. Make one with
+// NewTool.
+type Tool struct {
+	// Name is the name of the agent's tool, e.g. "request_review".
+	Name string
+	// Description tells the agent what the tool does and when to use it.
+	Description string
+	// Schema describes the tool's parameters, a JSON object.
+	Schema *jsonschema.Schema
+	// Roles are the agents that have the tool; empty means all of them.
+	Roles []string
+	// EndsTurn marks a tool whose call is what the turn was for, so the owner
+	// is not sent the agent's output for a turn that ended without a message.
+	EndsTurn bool
+
+	run func(ctx context.Context, t Task, params json.RawMessage) (string, error)
+}
+
+// NewTool defines a tool whose parameters are a P, described like an
+// action's. run gets the task that called it and returns the result for the
+// agent; a *UserError is the agent's mistake and is shown to it.
+func NewTool[P any](name, description string, run func(ctx context.Context, t Task, p P) (string, error)) Tool {
+	schema, err := jsonschema.For[P](nil)
+	if err != nil {
+		panic(fmt.Sprintf("tool %s: %v", name, err))
+	}
+	return Tool{
+		Name: name, Description: description, Schema: schema,
+		run: func(ctx context.Context, t Task, params json.RawMessage) (string, error) {
+			var p P
+			if err := json.Unmarshal(params, &p); err != nil {
+				return "", &UserError{"invalid parameters: " + err.Error()}
+			}
+			return run(ctx, t, p)
+		},
+	}
+}
+
+// For returns a copy of the tool that only the agents with these roles have.
+func (t Tool) For(roles ...string) Tool {
+	t.Roles = roles
+	return t
+}
+
+// Ending returns a copy of the tool with EndsTurn set.
+func (t Tool) Ending() Tool {
+	t.EndsTurn = true
+	return t
+}
+
+// Tools returns the tools the agent of a task has, by name.
+func (h *Harness) Tools(task string) []Tool {
+	t, ok := h.Task(task)
+	if !ok {
+		return nil
+	}
+	var out []Tool
+	for _, tool := range h.tools {
+		if len(tool.Roles) == 0 || slices.Contains(tool.Roles, t.Role) {
+			out = append(out, tool)
+		}
+	}
+	slices.SortFunc(out, func(a, b Tool) int { return strings.Compare(a.Name, b.Name) })
+	return out
+}
+
+// CallTool runs a tool for a task.
+func (h *Harness) CallTool(ctx context.Context, task, name string, params json.RawMessage) (string, error) {
+	t, ok := h.Task(task)
+	if !ok {
+		return "", fmt.Errorf("no task %s", task)
+	}
+	tool, ok := h.tools[name]
+	if !ok || (len(tool.Roles) > 0 && !slices.Contains(tool.Roles, t.Role)) {
+		return "", &UserError{fmt.Sprintf("there is no tool %q", name)}
+	}
+	result, err := tool.run(ctx, t, params)
+	// saving also counts as activity, which keeps a long turn alive
+	h.update(task, func(t *Task) { t.TurnSent = t.TurnSent || (err == nil && tool.EndsTurn) })
+	return result, err
+}

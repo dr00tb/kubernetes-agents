@@ -1,12 +1,12 @@
-// Package server is asre's HTTP API. It has three audiences:
+// Package server is the HTTP API of asre and ard. It has three audiences:
 //
 //   - Alertmanager, at /alertmanager;
 //   - sandboxes, under /task/ and at /mcp (their tools over MCP),
 //     authenticated by their task token;
 //   - the owner's CLI, under /api/, authenticated by the admin token.
 //
-// It also serves its own binary at /bin/asre, which workspaces download to run
-// `asre agent` inside the sandbox.
+// It also serves its own binary at /bin/<app>, which workspaces download to
+// run `<app> agent` inside the sandbox.
 package server
 
 import (
@@ -27,9 +27,14 @@ import (
 )
 
 type Server struct {
+	App        string // "asre" or "ard"
 	H          *harness.Harness
 	AdminToken string
 	Version    string
+	// Mount, if set, adds the application's own routes. Task wraps a handler
+	// so that it only runs for a request carrying a task's token, and gets
+	// that task's name.
+	Mount func(mux *http.ServeMux, task func(func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -41,7 +46,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /status", s.admin(func(w http.ResponseWriter, r *http.Request) {
 		reply(w, http.StatusOK, map[string]any{"workspace": s.H.Workspace(), "tasks": s.H.Tasks()})
 	}))
-	mux.HandleFunc("GET /bin/asre", s.binary)
+	mux.HandleFunc("GET /bin/"+s.App, s.binary)
 	mux.HandleFunc("POST /alertmanager", s.alertmanager)
 
 	mux.HandleFunc("GET /api/tasks", s.admin(func(w http.ResponseWriter, r *http.Request) {
@@ -75,6 +80,22 @@ func (s *Server) Handler() http.Handler {
 	}))
 	mux.HandleFunc("GET /task/repo", s.task(s.repo))
 	mux.HandleFunc("POST /task/pull-request", s.task(s.pullRequest))
+	mux.HandleFunc("POST /task/tool/{tool}", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
+		params, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			fail(w, &harness.UserError{Msg: err.Error()})
+			return
+		}
+		result, err := s.H.CallTool(r.Context(), name, r.PathValue("tool"), params)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		reply(w, http.StatusOK, map[string]string{"result": result})
+	}))
+	if s.Mount != nil {
+		s.Mount(mux, s.task)
+	}
 	return logRequests(mux)
 }
 
@@ -134,7 +155,7 @@ func (s *Server) binary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("X-Asre-Version", s.Version)
+	w.Header().Set("X-Version", s.Version)
 	http.ServeFile(w, r, exe)
 }
 
@@ -144,7 +165,7 @@ func (s *Server) alertmanager(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	// Alertmanager retries on failure and asre deduplicates, so always accept
+	// Alertmanager retries on failure and the engine deduplicates, so always accept
 	alerts.Handle(context.WithoutCancel(r.Context()), s.H, p)
 	reply(w, http.StatusOK, map[string]any{})
 }
@@ -291,6 +312,12 @@ func logRequests(next http.Handler) http.Handler {
 		if r.URL.Path == "/healthz" {
 			return
 		}
-		slog.Info("http", "method", r.Method, "path", r.URL.Path, "status", rec.code, "duration", time.Since(start).Round(time.Millisecond))
+		path := r.URL.Path
+		// the Kubernetes proxy's address carries the task's token
+		if rest, ok := strings.CutPrefix(path, "/kube/"); ok {
+			_, rest, _ = strings.Cut(rest, "/")
+			path = "/kube/…/" + rest
+		}
+		slog.Info("http", "method", r.Method, "path", path, "status", rec.code, "duration", time.Since(start).Round(time.Millisecond))
 	})
 }

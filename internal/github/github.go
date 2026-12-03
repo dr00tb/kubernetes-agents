@@ -110,13 +110,17 @@ func (c *Client) defaultBranch(ctx context.Context, repo string) (string, error)
 	return r.DefaultBranch, nil
 }
 
-// Tarball returns the commit SHA at the head of the default branch of repo
-// (owner/name) and a gzipped tarball of it. The caller closes the reader.
-func (c *Client) Tarball(ctx context.Context, repoName string) (string, io.ReadCloser, error) {
+// Tarball returns the commit SHA at the head of a branch of repo (owner/name),
+// the default branch when ref is empty, and a gzipped tarball of it. The
+// caller closes the reader.
+func (c *Client) Tarball(ctx context.Context, repoName, ref string) (string, io.ReadCloser, error) {
 	repo := "/repos/" + repoName
-	base, err := c.defaultBranch(ctx, repo)
-	if err != nil {
-		return "", nil, err
+	base := ref
+	if base == "" {
+		var err error
+		if base, err = c.defaultBranch(ctx, repo); err != nil {
+			return "", nil, err
+		}
 	}
 	resp, err := c.do(ctx, http.MethodGet, repo+"/commits/"+url.PathEscape(base), nil, "application/vnd.github.sha")
 	if err != nil {
@@ -302,4 +306,55 @@ func (c *Client) Open(ctx context.Context, repoName string, pr *PullRequest, bra
 		err = c.json(ctx, http.MethodPost, repo+"/pulls", map[string]any{"title": pr.Title, "head": branch, "base": base, "body": body}, &out)
 	}
 	return out.URL, err
+}
+
+var pullURL = regexp.MustCompile(`/pull/(\d+)$`)
+
+// pull turns a pull request's URL, as Open returns it, into its API path.
+func pull(repoName, prURL string) (string, error) {
+	m := pullURL.FindStringSubmatch(prURL)
+	if m == nil {
+		return "", fmt.Errorf("%q is not a pull request URL", prURL)
+	}
+	return "/repos/" + repoName + "/pulls/" + m[1], nil
+}
+
+// Review posts a review of a pull request: an approval, or a request for
+// changes. An account cannot do either on its own pull request, so with
+// asComment the review is posted as a comment that says which it is.
+func (c *Client) Review(ctx context.Context, repoName, prURL string, approve, asComment bool, body string) error {
+	p, err := pull(repoName, prURL)
+	if err != nil {
+		return err
+	}
+	event, verdict := "REQUEST_CHANGES", "Changes requested"
+	if approve {
+		event, verdict = "APPROVE", "Approved"
+	}
+	if asComment {
+		event, body = "COMMENT", "**"+verdict+"**\n\n"+body
+	}
+	return c.json(ctx, http.MethodPost, p+"/reviews", map[string]any{"event": event, "body": body}, nil)
+}
+
+// Merge squashes a pull request into its base branch and deletes its branch.
+func (c *Client) Merge(ctx context.Context, repoName, prURL string) error {
+	p, err := pull(repoName, prURL)
+	if err != nil {
+		return err
+	}
+	var pr struct {
+		Head struct {
+			Ref string `json:"ref"`
+		} `json:"head"`
+	}
+	if err := c.json(ctx, http.MethodGet, p, nil, &pr); err != nil {
+		return err
+	}
+	if err := c.json(ctx, http.MethodPut, p+"/merge", map[string]any{"merge_method": "squash"}, nil); err != nil {
+		return err
+	}
+	// the change is merged; a branch left behind is only untidy
+	_ = c.json(ctx, http.MethodDelete, "/repos/"+repoName+"/git/refs/heads/"+pr.Head.Ref, nil, nil)
+	return nil
 }

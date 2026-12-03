@@ -66,10 +66,11 @@ func TestMCPTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	cfg := &config.Config{MaxRunning: 1, MaxTasksPerHour: 6, MaxMessageChars: 450, Reinvestigate: time.Hour,
+	cfg := &config.Config{App: "asre", MaxRunning: 1, MaxTasksPerHour: 6, MaxMessageChars: 450, Reinvestigate: time.Hour,
 		DoneTTL: time.Hour, AwaitingTTL: time.Hour, RunTimeout: time.Hour, ProtectedNamespace: map[string]bool{"kube-system": true}}
 	out := &sink{}
-	h, err := harness.New(cfg, nopAX{}, st, out, nil, agent, (&kube.Client{}).RestartAction(cfg.ProtectedNamespace))
+	h, err := harness.New(cfg, nopAX{}, st, out, nil, map[string]*harness.Agent{"": agent},
+		harness.Options{Actions: []harness.Action{(&kube.Client{}).RestartAction(cfg.ProtectedNamespace)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +86,7 @@ func TestMCPTools(t *testing.T) {
 		return nil
 	})
 
-	srv := httptest.NewServer((&Server{H: h, Version: "test"}).Handler())
+	srv := httptest.NewServer((&Server{App: "asre", H: h, Version: "test"}).Handler())
 	defer srv.Close()
 
 	// the task list is the owner's

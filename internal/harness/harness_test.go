@@ -159,7 +159,7 @@ func newEnv(t *testing.T) *env {
 		ax: &fakeAX{states: map[string]string{}, deleted: map[string]bool{}}, sig: &fakeSignal{}, actor: &fakeActor{},
 		db: filepath.Join(t.TempDir(), "asre.db"),
 		cfg: &config.Config{
-			SelfURL: "http://asre:8080", Version: "test", MaxRunning: 1, MaxTasksPerHour: 6,
+			App: "asre", SelfURL: "http://asre:8080", Version: "test", MaxRunning: 1, MaxTasksPerHour: 6,
 			DoneTTL: 48 * time.Hour, AwaitingTTL: 168 * time.Hour, Reinvestigate: 168 * time.Hour,
 			MaxMessageChars: 450, OwnerName: "Adam", RunTimeout: 45 * time.Minute,
 			ProtectedNamespace: map[string]bool{"kube-system": true},
@@ -178,7 +178,7 @@ func (e *env) reopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	h, err := New(e.cfg, e.ax, st, e.sig, nil, e.agent, e.actor.action())
+	h, err := New(e.cfg, e.ax, st, e.sig, nil, map[string]*Agent{"": e.agent}, Options{Actions: []Action{e.actor.action()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,7 @@ func TestLifecycle(t *testing.T) {
 	if got := e.state(a).State; got != Running {
 		t.Fatalf("a: %s, want running", got)
 	}
-	if msgs := e.h.Inbox(a); len(msgs) != 1 || msgs[0] != "2" {
+	if msgs := e.h.Inbox(a); len(msgs) != 1 || msgs[0] != "Reply from Adam on Signal: 2" {
 		t.Fatalf("inbox: %q", msgs)
 	}
 }
@@ -356,7 +356,7 @@ func TestQuotedReplyAndApproval(t *testing.T) {
 
 func TestWaitsForWorkspace(t *testing.T) {
 	e := newEnv(t)
-	e.h.workspace = ""
+	e.h.workspaces = nil
 	a := submit(t, e.h, "a")
 	if err := e.h.step(ctx); err != nil {
 		t.Fatal(err)
@@ -548,8 +548,8 @@ func TestSpaced(t *testing.T) {
 
 func TestWorkspaceName(t *testing.T) {
 	k := testAgent(t)
-	n1, m1 := k.workspace("http://asre:8080", "1")
-	n2, _ := k.workspace("http://asre:8080", "2")
+	n1, m1 := k.workspace(&config.Config{App: "asre", SelfURL: "http://asre:8080", Version: "1"})
+	n2, _ := k.workspace(&config.Config{App: "asre", SelfURL: "http://asre:8080", Version: "2"})
 	if n1 == n2 {
 		t.Fatal("a new version must give a new workspace")
 	}
@@ -654,17 +654,17 @@ func TestCleanup(t *testing.T) {
 
 func TestRepoFor(t *testing.T) {
 	e := newEnv(t)
-	if r, _ := e.h.repoFor(""); r != "dr00tb/a" {
+	if r, _ := e.h.repoFor("", ""); r != "dr00tb/a" {
 		t.Fatalf("first repo: %q", r)
 	}
-	if r, err := e.h.repoFor("dr00tb/b"); err != nil || r != "dr00tb/b" {
+	if r, err := e.h.repoFor("", "dr00tb/b"); err != nil || r != "dr00tb/b" {
 		t.Fatalf("allowed repo: %q %v", r, err)
 	}
-	if _, err := e.h.repoFor("dr00tb/c"); err == nil {
+	if _, err := e.h.repoFor("", "dr00tb/c"); err == nil {
 		t.Fatal("accepted a repository the agent does not list")
 	}
 	e.agent.Repos = nil
-	if r, err := e.h.repoFor(""); err != nil || r != "" {
+	if r, err := e.h.repoFor("", ""); err != nil || r != "" {
 		t.Fatalf("no repositories: %q %v", r, err)
 	}
 }
