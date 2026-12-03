@@ -12,6 +12,15 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-04
+
+### Added
+
+- ard: `/site/<task token>/<path>` is the idea's own address for its agents.
+  AX does not let a sandbox's gateway allow every host, and a gateway cannot
+  name one host per idea, so the agents reach their proof of concept through
+  ard instead.
+
 ## [0.4.1] - 2026-12-03
 
 ### Fixed
@@ -223,7 +232,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/dr00tb/asre/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/dr00tb/asre/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/dr00tb/asre/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/dr00tb/asre/compare/v0.3.0...v0.3.1

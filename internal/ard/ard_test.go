@@ -100,6 +100,10 @@ func (repo) Open(_ context.Context, _ string, _ *github.PullRequest, branch, _ s
 	return "https://github.com/o/ard/pull/7", nil
 }
 
+type roundTrip func(*http.Request) (*http.Response, error)
+
+func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
 	for range 300 {
@@ -245,6 +249,28 @@ func TestIdea(t *testing.T) {
 	}
 	if msgs := h.Inbox(lead); len(msgs) != 1 || !strings.Contains(msgs[0], "approved") || !strings.Contains(msgs[0], "Tell Adam") {
 		t.Fatalf("lead's inbox: %q", msgs)
+	}
+
+	// both agents reach the idea's address through ard, and only that address
+	app.siteTransport = roundTrip(func(r *http.Request) (*http.Response, error) {
+		rec := httptest.NewRecorder()
+		_, _ = io.WriteString(rec, r.URL.Scheme+"://"+r.Host+r.URL.Path+"?"+r.URL.RawQuery)
+		return rec.Result(), nil
+	})
+	mux := http.NewServeMux()
+	mux.HandleFunc("/site/{token}/{rest...}", app.site)
+	for _, task := range []string{lead, reviewer} {
+		tk, _ := h.Task(task)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/site/"+tk.Token+"/api/todos?done=1", nil))
+		if got, want := rec.Body.String(), "https://"+ns+".example.com/api/todos?done=1"; got != want {
+			t.Fatalf("%s got %q, want %q", task, got, want)
+		}
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/site/nope/", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("an unknown token got %d", rec.Code)
 	}
 
 	// dropping the idea deletes what was built

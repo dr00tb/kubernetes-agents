@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httputil"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -78,6 +79,8 @@ type App struct {
 	reviewer  *github.Client // nil when there is no second account
 	h         *harness.Harness
 	buildDir  string
+	// siteTransport carries requests to an idea's address; the default one outside tests.
+	siteTransport http.RoundTripper
 
 	mu      sync.Mutex
 	builds  map[string]*build
@@ -356,9 +359,11 @@ func (a *App) review(ctx context.Context, t harness.Task, v verdict) (string, er
 
 // ------------------------------------------------------------------ routes
 
-// Mount adds ard's routes: the Kubernetes proxy and image builds.
+// Mount adds ard's routes: the Kubernetes proxy, the idea's own address and
+// image builds.
 func (a *App) Mount(mux *http.ServeMux, task func(func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc) {
 	mux.HandleFunc("/kube/{token}/{rest...}", a.proxy)
+	mux.HandleFunc("/site/{token}/{rest...}", a.site)
 	mux.HandleFunc("POST /task/build", task(a.startBuild))
 	mux.HandleFunc("GET /task/build/{id}", task(a.buildStatus))
 	mux.HandleFunc("GET /build/{id}/context", a.buildContext)
@@ -389,4 +394,32 @@ func (a *App) proxy(w http.ResponseWriter, r *http.Request) {
 		a.h.SetVar(name, "kubectl", time.Now().UTC().Format(time.RFC3339))
 	}
 	a.kube.Proxy(w, r, ns, a.set.ServiceAccounts[t.Role], "/"+r.PathValue("rest"))
+}
+
+// site is the idea's own address for its agents: /site/<token>/<path> is
+// https://<host>/<path>. A sandbox's gateway lists the hosts it may reach and
+// cannot name one per idea, and opening every host of the internal domain to
+// an agent with internet access would be far too much.
+func (a *App) site(w http.ResponseWriter, r *http.Request) {
+	name, ok := a.h.TaskByToken(r.PathValue("token"))
+	if !ok {
+		http.Error(w, "unknown task token", http.StatusUnauthorized)
+		return
+	}
+	t, _ := a.h.Task(name)
+	_, root, err := a.namespaceOf(t)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+	host := root.Vars["host"]
+	(&httputil.ReverseProxy{
+		Transport:     a.siteTransport,
+		FlushInterval: -1,
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.Out.URL.Scheme, pr.Out.URL.Host = "https", host
+			pr.Out.URL.Path, pr.Out.URL.RawPath = "/"+r.PathValue("rest"), ""
+			pr.Out.Host = host
+		},
+	}).ServeHTTP(w, r)
 }
