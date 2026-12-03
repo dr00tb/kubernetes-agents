@@ -147,6 +147,9 @@ it.
   proxy, which forwards to the API server as the service account `ard.yaml`
   names for the agent's role, so what an agent can do is what the template
   grants that account. The sandbox holds no cluster credential.
+- **Its address, through ard too.** `$ARD_URL/site/$ARD_TASK_TOKEN/<path>`
+  is `https://<the idea's host>/<path>`, so a sandbox's gateway does not have
+  to allow the hosts proofs of concept are served at.
 - **Images.** `ard agent build <image> <dir>` sends the directory to ard,
   which builds it in a rootless BuildKit Job in its own namespace and pushes
   `<registry>/<idea>/<image>:<build>`.

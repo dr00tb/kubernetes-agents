@@ -313,10 +313,12 @@ func logRequests(next http.Handler) http.Handler {
 			return
 		}
 		path := r.URL.Path
-		// the Kubernetes proxy's address carries the task's token
-		if rest, ok := strings.CutPrefix(path, "/kube/"); ok {
-			_, rest, _ = strings.Cut(rest, "/")
-			path = "/kube/…/" + rest
+		// these addresses carry the task's token
+		for _, prefix := range []string{"/kube/", "/site/"} {
+			if rest, ok := strings.CutPrefix(path, prefix); ok {
+				_, rest, _ = strings.Cut(rest, "/")
+				path = prefix + "…/" + rest
+			}
 		}
 		slog.Info("http", "method", r.Method, "path", path, "status", rec.code, "duration", time.Since(start).Round(time.Millisecond))
 	})
