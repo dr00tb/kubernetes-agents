@@ -216,7 +216,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/dr00tb/asre/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/dr00tb/asre/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/dr00tb/asre/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/dr00tb/asre/compare/v0.1.0...v0.2.0
