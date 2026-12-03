@@ -34,9 +34,24 @@ type sentOut struct {
 	Sent bool `json:"sent"`
 }
 
-// mcpServer has the tools notify and ask, and propose_<name> for every action.
+// mcpServer has the tools notify and ask, propose_<name> for every action, and
+// the application's tools for the task's agent.
 func (s *Server) mcpServer(task string) *mcp.Server {
-	srv := mcp.NewServer(&mcp.Implementation{Name: "asre", Version: s.Version}, nil)
+	srv := mcp.NewServer(&mcp.Implementation{Name: s.App, Version: s.Version}, nil)
+	text := func(t string, isError bool) *mcp.CallToolResult {
+		return &mcp.CallToolResult{IsError: isError, Content: []mcp.Content{&mcp.TextContent{Text: t}}}
+	}
+	for _, t := range s.H.Tools(task) {
+		srv.AddTool(&mcp.Tool{Name: t.Name, Description: t.Description, InputSchema: t.Schema},
+			func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				result, err := s.H.CallTool(ctx, task, t.Name, req.Params.Arguments)
+				if err != nil {
+					// a tool error, which the agent can read and fix
+					return text(err.Error(), true), nil
+				}
+				return text(result, false), nil
+			})
+	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "notify",
 		Description: "Send the owner a Signal message that needs no answer, such as a report or a result. Ends with your turn: send one message per turn.",

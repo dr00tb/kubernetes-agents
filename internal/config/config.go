@@ -1,4 +1,4 @@
-// Package config reads asre's settings from the environment.
+// Package config reads the server's settings from the environment.
 package config
 
 import (
@@ -10,9 +10,13 @@ import (
 	"time"
 )
 
-// Config is everything `asre serve` needs. Secrets come from the environment
+// Config is everything `serve` needs. Secrets come from the environment
 // too, so they can be mounted from Kubernetes Secrets.
 type Config struct {
+	// App is the application's name, "asre" or "ard". It names what the
+	// application owns in AX and prefixes what it passes to sandboxes: an app
+	// "ard" sets ARD_URL, labels its tasks ard-task and serves /bin/ard.
+	App       string
 	Listen    string
 	AXServer  string // ax-server address, e.g. http://ax-server.ax-system.svc.cluster.local:8080
 	Atespace  string
@@ -39,28 +43,34 @@ type Config struct {
 	SignalMe      string
 
 	GitHubToken        string
+	GitHubReviewToken  string // a second account, which reviews what the first one wrote
 	GitHubAPI          string
 	ProtectedNamespace map[string]bool
 	KubeAPI            string
 }
 
-// FromEnv reads the configuration. Missing required values are an error.
-func FromEnv(version string) (*Config, error) {
+// Prefix is the prefix of the environment variables a sandbox gets, e.g. "ASRE_".
+func (c *Config) Prefix() string { return strings.ToUpper(c.App) + "_" }
+
+// FromEnv reads the configuration of app. Missing required values are an error.
+func FromEnv(app, version string) (*Config, error) {
 	c := &Config{
+		App:                app,
 		Listen:             env("LISTEN", ":8080"),
 		AXServer:           env("AX_SERVER", "http://ax-server.ax-system.svc.cluster.local:8080"),
 		Atespace:           env("ATESPACE", "ax-agents"),
-		SelfURL:            env("SELF_URL", "http://asre.asre.svc.cluster.local:8080"),
+		SelfURL:            env("SELF_URL", fmt.Sprintf("http://%s.%s.svc.cluster.local:8080", app, app)),
 		ConfigDir:          env("CONFIG_DIR", "/config"),
-		DBPath:             env("DB_PATH", "/state/asre.db"),
+		DBPath:             env("DB_PATH", "/state/"+app+".db"),
 		Version:            version,
 		OwnerName:          env("OWNER_NAME", "the owner"),
-		AdminToken:         os.Getenv("ASRE_ADMIN_TOKEN"),
+		AdminToken:         os.Getenv(strings.ToUpper(app) + "_ADMIN_TOKEN"),
 		SignalURL:          env("SIGNAL_URL", "http://signal-cli.signal-cli.svc.cluster.local:8080"),
 		SignalRPCAddr:      env("SIGNAL_RPC_ADDR", "signal-cli.signal-cli.svc.cluster.local:6002"),
 		SignalBot:          os.Getenv("SIGNAL_BOT_ACI"),
 		SignalMe:           os.Getenv("SIGNAL_ME_ACI"),
 		GitHubToken:        os.Getenv("GITHUB_TOKEN"),
+		GitHubReviewToken:  os.Getenv("GITHUB_REVIEW_TOKEN"),
 		GitHubAPI:          env("GITHUB_API", "https://api.github.com"),
 		KubeAPI:            env("KUBE_API", "https://kubernetes.default.svc"),
 		ProtectedNamespace: map[string]bool{},

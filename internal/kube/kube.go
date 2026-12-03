@@ -69,9 +69,11 @@ func (c *Client) RestartAction(protected map[string]bool) harness.Action {
 // Client calls the Kubernetes API from inside the cluster.
 type Client struct {
 	API       string
+	Namespace string // the pod's own
 	http      *http.Client
 	tokenFile string
 	now       func() time.Time
+	tokens    tokens
 }
 
 // InCluster returns a client authenticated with the pod's service account.
@@ -82,15 +84,43 @@ func InCluster(api string) (*Client, error) {
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(ca)
-	return &Client{API: api, tokenFile: saDir + "/token", now: time.Now, http: &http.Client{
+	ns, _ := os.ReadFile(saDir + "/namespace")
+	return &Client{API: api, Namespace: strings.TrimSpace(string(ns)), tokenFile: saDir + "/token", now: time.Now, http: &http.Client{
 		Timeout:   30 * time.Second,
 		Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}},
 	}}, nil
 }
 
+// StatusError is a response from the API server that is not a success.
+type StatusError struct {
+	Method, Path string
+	Code         int
+	Body         string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("%s %s: HTTP %d: %s", e.Method, e.Path, e.Code, e.Body)
+}
+
+// NotFound reports whether err is the API server saying there is no such object.
+func NotFound(err error) bool {
+	var se *StatusError
+	return errors.As(err, &se) && se.Code == http.StatusNotFound
+}
+
 // call sends a request, with body as a strategic merge patch if there is one,
 // and decodes the JSON reply into out.
 func (c *Client) call(ctx context.Context, method, path string, body []byte, out any) error {
+	contentType := ""
+	if body != nil {
+		contentType = "application/strategic-merge-patch+json"
+	}
+	return c.send(ctx, method, path, contentType, body, out)
+}
+
+// send sends a request and decodes the JSON reply into out, or copies it
+// there if out is a *[]byte.
+func (c *Client) send(ctx context.Context, method, path, contentType string, body []byte, out any) error {
 	// the token is rotated on disk; read it every time
 	token, err := os.ReadFile(c.tokenFile)
 	if err != nil {
@@ -101,8 +131,8 @@ func (c *Client) call(ctx context.Context, method, path string, body []byte, out
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
-	if body != nil {
-		req.Header.Set("Content-Type", "application/strategic-merge-patch+json")
+	if contentType != "" {
+		req.Header.Set("Content-Type", contentType)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
@@ -111,12 +141,17 @@ func (c *Client) call(ctx context.Context, method, path string, body []byte, out
 	defer resp.Body.Close()
 	if resp.StatusCode/100 != 2 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 500))
-		return fmt.Errorf("%s %s: HTTP %d: %s", method, path, resp.StatusCode, b)
+		return &StatusError{Method: method, Path: path, Code: resp.StatusCode, Body: string(b)}
 	}
-	if out == nil {
+	switch out := out.(type) {
+	case nil:
 		return nil
+	case *[]byte:
+		*out, err = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+		return err
+	default:
+		return json.NewDecoder(resp.Body).Decode(out)
 	}
-	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 // restart is what `kubectl rollout restart` does: it stamps the pod template,
@@ -146,4 +181,10 @@ func (c *Client) restart(ctx context.Context, a Restart) (string, error) {
 		return "", err
 	}
 	return fmt.Sprintf("a rolling restart has started; follow it with `kubectl -n %s rollout status %s/%s`", a.Namespace, a.Kind, a.Name), nil
+}
+
+// NewClient returns a client for the API server at api that reads its token
+// from tokenFile on every call, for use outside a pod and in tests.
+func NewClient(api, namespace, tokenFile string, hc *http.Client) *Client {
+	return &Client{API: api, Namespace: namespace, tokenFile: tokenFile, now: time.Now, http: hc}
 }

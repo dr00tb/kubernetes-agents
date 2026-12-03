@@ -128,6 +128,60 @@ Environment variables, with defaults:
 | `PROTECTED_NAMESPACES` | `kube-system,longhorn-system` |
 | `TASK_DEBUG` | `false`: `true` allows `ax ssh` into tasks |
 
+## ard
+
+The same engine runs a second application, `ard` (agentic R&D), from the same
+image with the command `/usr/local/bin/ard`. Instead of alerts it takes
+ideas: the owner sends its Signal account a message starting with `idea`
+(or runs `ard run "<idea>"`), and agents build a proof of concept and deploy
+it.
+
+- **A namespace per idea.** When an idea's task starts, ard applies
+  `namespace.yaml` from `CONFIG_DIR` as `ard-<name>`: the Namespace and
+  whatever the template puts in it (quota, network policy, the service
+  accounts the agents act as, a route). Cancelling the idea, or its task
+  expiring after `DONE_TTL`, deletes the namespace and everything in it. ard
+  never touches a namespace whose name does not start with `ard-`; hold its
+  service account to that in the cluster as well.
+- **Agents work in it through ard.** `kubectl` in a sandbox points at ard's
+  proxy, which forwards to the API server as the service account `ard.yaml`
+  names for the agent's role, so what an agent can do is what the template
+  grants that account. The sandbox holds no cluster credential.
+- **Images.** `ard agent build <image> <dir>` sends the directory to ard,
+  which builds it in a rootless BuildKit Job in its own namespace and pushes
+  `<registry>/<idea>/<image>:<build>`.
+- **Two agents per idea.** The developer writes the code into `<name>/` of
+  the repository and opens a pull request for it, deploys, then calls
+  `request_review`. The reviewer, a second task with its own workspace and
+  instructions, checks the pull request and the running deployment and calls
+  `review`. Its verdict is posted on the pull request (as a review by a
+  second GitHub account if `GITHUB_REVIEW_TOKEN` is set, else as a comment)
+  and sent to the developer. Changes requested start another round, up to
+  `maxRounds`; an approval merges the pull request, and the developer tells
+  the owner.
+
+`CONFIG_DIR` for ard holds one directory per agent, each laid out like
+asre's (`developer/agent.yaml`, `developer/workspace.yaml`, gateways, and the
+same for `reviewer/`), plus:
+
+```yaml
+# ard.yaml
+host: NAMESPACE.example.com       # where a proof of concept is served
+serviceAccounts:                  # per role: who the agent is in the namespace
+  developer: agent
+  reviewer: viewer
+maxRounds: 5
+build:
+  registry: registry.example.com/ard
+  secret: registry-push           # dockerconfigjson, in ard's namespace
+```
+
+`namespace.yaml` is YAML documents with the placeholders `NAMESPACE`, `NAME`
+(the idea's) and `HOST`. Set `ARD_KUBECONFIG` in an agent's `env` to the
+path where its kubeconfig should be written. ard reads the same environment
+variables as asre, with `ARD_ADMIN_TOKEN` for its API; ideas take longer
+than alerts, so raise `RUN_TIMEOUT`, `TURN_TIMEOUT` and `DONE_TTL`.
+
 ## Releases
 
 See [CHANGELOG.md](CHANGELOG.md). Add the version's section, then push a
@@ -138,7 +192,10 @@ GitHub release with that section as its notes.
 
 ```
 go test -race ./...
-CGO_ENABLED=0 go build ./cmd/asre
+CGO_ENABLED=0 go build ./cmd/asre ./cmd/ard
 ```
+
+`internal/harness` is the engine both applications share; `cmd/asre` and
+`internal/ard` are what each adds to it through `harness.Options`.
 
 The AX client package is alpha; asre pins its version in `go.mod`.
