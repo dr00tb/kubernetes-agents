@@ -2,9 +2,12 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"maps"
 	"net/http"
+	"slices"
 
-	"github.com/dr00tb/asre/internal/kube"
+	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -27,17 +30,11 @@ type messageIn struct {
 	Text string `json:"text" jsonschema:"the message, in the shape AGENTS.md describes"`
 }
 
-type restartIn struct {
-	Namespace string `json:"namespace" jsonschema:"namespace of the workload"`
-	Kind      string `json:"kind" jsonschema:"deployment, statefulset or daemonset"`
-	Name      string `json:"name" jsonschema:"name of the workload"`
-	Text      string `json:"text" jsonschema:"what is wrong and why a restart fixes it, in the Proposal shape"`
-}
-
 type sentOut struct {
 	Sent bool `json:"sent"`
 }
 
+// mcpServer has the tools notify and ask, and propose_<name> for every action.
 func (s *Server) mcpServer(task string) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "asre", Version: s.Version}, nil)
 	mcp.AddTool(srv, &mcp.Tool{
@@ -52,12 +49,35 @@ func (s *Server) mcpServer(task string) *mcp.Server {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in messageIn) (*mcp.CallToolResult, sentOut, error) {
 		return nil, sentOut{true}, s.H.Notify(ctx, task, in.Text, true)
 	})
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "propose_restart",
-		Description: "Propose restarting a workload. The owner gets your message with the action attached; if they approve, it is carried out and you are told the result.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in restartIn) (*mcp.CallToolResult, sentOut, error) {
-		a := kube.Action{Type: "restart", Kind: in.Kind, Namespace: in.Namespace, Name: in.Name}
-		return nil, sentOut{true}, s.H.Propose(ctx, task, a, in.Text)
-	})
+	for _, a := range s.H.Actions() {
+		srv.AddTool(&mcp.Tool{
+			Name:        "propose_" + a.Name,
+			Description: a.Description + " The owner gets your message with the action attached; if they approve, it is carried out and you are told the result.",
+			InputSchema: proposeSchema(a.Schema),
+		}, func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			var in struct {
+				Text string `json:"text"`
+			}
+			_ = json.Unmarshal(req.Params.Arguments, &in)
+			// the action ignores the text among its parameters
+			if err := s.H.Propose(ctx, task, a.Name, req.Params.Arguments, in.Text); err != nil {
+				// a tool error, which the agent can read and fix
+				return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: err.Error()}}}, nil
+			}
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: `{"sent":true}`}}}, nil
+		})
+	}
 	return srv
+}
+
+// proposeSchema is an action's parameters plus the message that goes with a proposal.
+func proposeSchema(params *jsonschema.Schema) *jsonschema.Schema {
+	s := *params
+	s.Properties = maps.Clone(params.Properties)
+	if s.Properties == nil {
+		s.Properties = map[string]*jsonschema.Schema{}
+	}
+	s.Properties["text"] = &jsonschema.Schema{Type: "string", Description: "what is wrong and why this fixes it, in the Proposal shape"}
+	s.Required = append(slices.Clone(params.Required), "text")
+	return &s
 }

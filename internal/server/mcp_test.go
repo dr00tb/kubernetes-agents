@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -22,24 +24,21 @@ import (
 
 type nopAX struct{}
 
-func (nopAX) ApplyGateway(context.Context, []byte) error          { return nil }
-func (nopAX) ApplyWorkspace(context.Context, []byte) error        { return nil }
-func (nopAX) CreateTask(context.Context, axapi.TaskSpec) error    { return nil }
-func (nopAX) ResumeTask(context.Context, string) error            { return nil }
-func (nopAX) SuspendTask(context.Context, string) error           { return nil }
-func (nopAX) DeleteTask(context.Context, string) error            { return nil }
-func (nopAX) Tasks(context.Context) ([]axapi.TaskInfo, error)     { return nil, nil }
-func (nopAX) Workspaces(context.Context) ([]string, error)        { return nil, nil }
-func (nopAX) DeleteWorkspace(context.Context, string) error       { return nil }
-func (nopActor) Run(context.Context, kube.Action) (string, error) { return "", nil }
+func (nopAX) ApplyGateway(context.Context, []byte) error       { return nil }
+func (nopAX) ApplyWorkspace(context.Context, []byte) error     { return nil }
+func (nopAX) CreateTask(context.Context, axapi.TaskSpec) error { return nil }
+func (nopAX) ResumeTask(context.Context, string) error         { return nil }
+func (nopAX) SuspendTask(context.Context, string) error        { return nil }
+func (nopAX) DeleteTask(context.Context, string) error         { return nil }
+func (nopAX) Tasks(context.Context) ([]axapi.TaskInfo, error)  { return nil, nil }
+func (nopAX) Workspaces(context.Context) ([]string, error)     { return nil, nil }
+func (nopAX) DeleteWorkspace(context.Context, string) error    { return nil }
 func (s *sink) Send(_ context.Context, text string) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.sent = append(s.sent, text)
 	return int64(len(s.sent)), nil
 }
-
-type nopActor struct{}
 
 type sink struct {
 	mu   sync.Mutex
@@ -70,7 +69,7 @@ func TestMCPTools(t *testing.T) {
 	cfg := &config.Config{MaxRunning: 1, MaxTasksPerHour: 6, MaxMessageChars: 450, Reinvestigate: time.Hour,
 		DoneTTL: time.Hour, AwaitingTTL: time.Hour, RunTimeout: time.Hour, ProtectedNamespace: map[string]bool{"kube-system": true}}
 	out := &sink{}
-	h, err := harness.New(cfg, nopAX{}, st, out, nopActor{}, nil, agent)
+	h, err := harness.New(cfg, nopAX{}, st, out, nil, agent, (&kube.Client{}).RestartAction(cfg.ProtectedNamespace))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -127,6 +126,23 @@ func TestMCPTools(t *testing.T) {
 		t.Fatalf("tools: %v", names)
 	}
 
+	// the action's parameters and the message, all required, nothing else
+	for _, tool := range tools.Tools {
+		if tool.Name != "propose_restart" {
+			continue
+		}
+		b, _ := json.Marshal(tool.InputSchema)
+		var schema struct {
+			Properties map[string]struct{ Description string }
+			Required   []string
+		}
+		_ = json.Unmarshal(b, &schema)
+		slices.Sort(schema.Required)
+		if strings.Join(schema.Required, ",") != "kind,name,namespace,text" || len(schema.Properties) != 4 || schema.Properties["kind"].Description == "" {
+			t.Fatalf("propose_restart schema: %s", b)
+		}
+	}
+
 	res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "notify", Arguments: map[string]any{"text": "**What** hello"}})
 	if err != nil || res.IsError {
 		t.Fatalf("notify: %v %+v", err, res)
@@ -143,5 +159,25 @@ func TestMCPTools(t *testing.T) {
 	}
 	if text := res.Content[0].(*mcp.TextContent).Text; !strings.Contains(text, "protected") {
 		t.Fatalf("error text: %q", text)
+	}
+	res, err = session.CallTool(ctx, &mcp.CallToolParams{Name: "propose_restart", Arguments: map[string]any{
+		"namespace": "shop", "kind": "Deployment", "name": "api", "text": "**What** x"}})
+	if err != nil || res.IsError {
+		t.Fatalf("propose_restart: %v %+v", err, res)
+	}
+	if last := out.sent[len(out.sent)-1]; !strings.Contains(last, "**Proposed** restart deployment `shop/api`") {
+		t.Fatalf("proposal: %q", last)
+	}
+
+	// the same over HTTP, in the flat body `asre agent propose` sends
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/task/propose", strings.NewReader(
+		`{"action":"restart","namespace":"shop","kind":"statefulset","name":"db","text":"**What** y"}`))
+	req.Header.Set("X-Task-Token", token)
+	hres, err := http.DefaultClient.Do(req)
+	if err != nil || hres.StatusCode != http.StatusOK {
+		t.Fatalf("POST /task/propose: %v %v", hres, err)
+	}
+	if last := out.sent[len(out.sent)-1]; !strings.Contains(last, "**Proposed** restart statefulset `shop/db`") {
+		t.Fatalf("proposal over HTTP: %q", last)
 	}
 }

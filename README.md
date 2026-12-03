@@ -11,7 +11,7 @@ asre, which holds the credentials the sandboxes never see.
 Alertmanager ─┐                          ┌─> Signal (owner)
 asre run ─────┼─> asre serve ─gRPC─> ax-server ─> task sandbox
               │      ^  │                           │
-              │      │  └─ GitHub, Kubernetes       │ asre agent notify|ask|propose-restart|
+              │      │  └─ GitHub, Kubernetes       │ asre agent notify|ask|propose|
               │      └──────────────────────────────┘            repo|pull-request|loop
 ```
 
@@ -118,6 +118,7 @@ Environment variables, with defaults:
 | `MAX_RUNNING`, `MAX_TASKS_PER_HOUR` | `2`, `6`; at least 1 |
 | `DONE_TTL`, `AWAITING_TTL`, `REINVESTIGATE_AFTER` | `48h`, `168h`, `168h` |
 | `RUN_TIMEOUT` | `45m` with no activity stops a running task |
+| `TURN_TIMEOUT` | `30m`: the longest one turn of the agent may take |
 | `MAX_MESSAGE_CHARS` | `450` |
 | `OWNER_NAME` | `the owner` |
 | `ASRE_ADMIN_TOKEN` | unset: `/api` refuses every request |

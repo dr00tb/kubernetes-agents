@@ -112,7 +112,7 @@ func serve() error {
 	messenger := &sig.Client{URL: cfg.SignalURL, RPCAddr: cfg.SignalRPCAddr, Bot: cfg.SignalBot, Owner: cfg.SignalMe}
 	repo := &github.Client{API: cfg.GitHubAPI, Token: cfg.GitHubToken}
 
-	h, err := harness.New(cfg, ax, st, messenger, kc, repo, agentCfg)
+	h, err := harness.New(cfg, ax, st, messenger, repo, agentCfg, kc.RestartAction(cfg.ProtectedNamespace))
 	if err != nil {
 		return err
 	}

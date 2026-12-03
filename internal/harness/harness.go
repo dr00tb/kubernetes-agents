@@ -24,7 +24,6 @@ import (
 	"github.com/dr00tb/asre/internal/axapi"
 	"github.com/dr00tb/asre/internal/config"
 	"github.com/dr00tb/asre/internal/github"
-	"github.com/dr00tb/asre/internal/kube"
 	"github.com/dr00tb/asre/internal/signal"
 	"github.com/dr00tb/asre/internal/store"
 )
@@ -53,15 +52,15 @@ type Task struct {
 	Created   time.Time `json:"created"`
 	Updated   time.Time `json:"updated"`
 
-	Inbox    []string     `json:"inbox"`
-	Sent     []int64      `json:"sent"`
-	Messages []string     `json:"messages,omitempty"` // the last few, for /status
-	Asked    bool         `json:"asked"`
-	Proposal *kube.Action `json:"proposal,omitempty"`
-	PRCalls  int          `json:"prCalls,omitempty"`
-	PR       string       `json:"pr,omitempty"`
-	TurnSent bool         `json:"turnSent,omitempty"` // a message was sent since the turn started
-	Failures int          `json:"failures,omitempty"` // consecutive failed starts or resumes
+	Inbox    []string  `json:"inbox"`
+	Sent     []int64   `json:"sent"`
+	Messages []string  `json:"messages,omitempty"` // the last few, for /status
+	Asked    bool      `json:"asked"`
+	Proposal *Proposal `json:"proposal,omitempty"`
+	PRCalls  int       `json:"prCalls,omitempty"`
+	PR       string    `json:"pr,omitempty"`
+	TurnSent bool      `json:"turnSent,omitempty"` // a message was sent since the turn started
+	Failures int       `json:"failures,omitempty"` // consecutive failed starts or resumes
 
 	WantSuspend  bool `json:"wantSuspend,omitempty"`
 	WantDelete   bool `json:"wantDelete,omitempty"`
@@ -73,11 +72,6 @@ type Messenger interface {
 	Send(ctx context.Context, text string) (int64, error)
 }
 
-// Actor carries out approved actions.
-type Actor interface {
-	Run(ctx context.Context, a kube.Action) (string, error)
-}
-
 // Repo opens pull requests.
 type Repo interface {
 	Enabled() bool
@@ -87,15 +81,15 @@ type Repo interface {
 
 // Harness is safe for concurrent use.
 type Harness struct {
-	cfg    *config.Config
-	ax     axapi.Sandbox
-	store  *store.Store
-	msg    Messenger
-	actor  Actor
-	repo   Repo
-	agent  *Agent
-	now    func() time.Time
-	maxPRs int
+	cfg     *config.Config
+	ax      axapi.Sandbox
+	store   *store.Store
+	msg     Messenger
+	actions map[string]Action
+	repo    Repo
+	agent   *Agent
+	now     func() time.Time
+	maxPRs  int
 
 	wake chan struct{} // tells the worker there is something to do before its next tick
 
@@ -116,10 +110,11 @@ type Harness struct {
 // approved: an approved action runs against the cluster.
 var approval = regexp.MustCompile(`(?i)^(?:(?:yes|yep|yeah|y|ok|okay|sure|approved?|go ahead|go|do it|please|👍)[\s,.!]*)+$`)
 
-// New loads the stored state.
-func New(cfg *config.Config, sb axapi.Sandbox, st *store.Store, msg Messenger, actor Actor, repo Repo, agent *Agent) (*Harness, error) {
+// New loads the stored state. actions are what agents may propose.
+func New(cfg *config.Config, sb axapi.Sandbox, st *store.Store, msg Messenger, repo Repo, agent *Agent, actions ...Action) (*Harness, error) {
 	h := &Harness{
-		cfg: cfg, ax: sb, store: st, msg: msg, actor: actor, repo: repo, agent: agent,
+		cfg: cfg, ax: sb, store: st, msg: msg, repo: repo, agent: agent,
+		actions:     map[string]Action{},
 		now:         time.Now,
 		maxPRs:      5,
 		wake:        make(chan struct{}, 1),
@@ -132,11 +127,19 @@ func New(cfg *config.Config, sb axapi.Sandbox, st *store.Store, msg Messenger, a
 		if err := json.Unmarshal(data, t); err != nil {
 			return err
 		}
+		// a proposal stored by 0.3 has no parameters to run it with; the
+		// owner's answer then reaches the agent as an ordinary reply
+		if t.Proposal != nil && t.Proposal.Params == nil {
+			t.Proposal = nil
+		}
 		h.tasks[t.Name] = t
 		return nil
 	})
 	if err != nil {
 		return nil, err
+	}
+	for _, a := range actions {
+		h.actions[a.Name] = a
 	}
 	if err := st.Get("handled", &h.handled); err != nil {
 		return nil, err
@@ -637,10 +640,11 @@ const ownLabel = "asre-task"
 func (h *Harness) taskSpec(t *Task, workspace string) axapi.TaskSpec {
 	k := h.agent
 	env := map[string]string{
-		"ASRE_URL":        h.cfg.SelfURL,
-		"ASRE_TASK_TOKEN": t.Token,
-		"ASRE_OWNER":      h.cfg.OwnerName,
-		"ASRE_REPO":       t.Repo,
+		"ASRE_URL":          h.cfg.SelfURL,
+		"ASRE_TASK_TOKEN":   t.Token,
+		"ASRE_OWNER":        h.cfg.OwnerName,
+		"ASRE_REPO":         t.Repo,
+		"ASRE_TURN_TIMEOUT": h.cfg.TurnTimeout.String(),
 	}
 	maps.Copy(env, k.Env)
 	labels := map[string]string{ownLabel: "true"}
@@ -910,17 +914,17 @@ func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
 	var note string
 	switch {
 	case proposal != nil && approval.MatchString(strings.TrimSpace(m.Text)):
-		// run outside the lock: it calls the Kubernetes API
-		result, err := h.actor.Run(ctx, *proposal)
+		// run outside the lock: it calls out, e.g. to the Kubernetes API
+		result, err := h.carryOut(ctx, proposal)
 		if err != nil {
-			slog.Error("approved action failed", "task", name, "action", proposal.String(), "err", err)
-			note = fmt.Sprintf("(automatic) %s approved your proposal (%s) but carrying it out failed: %v. The reply was: %q.", owner, proposal, err, m.Text)
+			slog.Error("approved action failed", "task", name, "action", proposal.Summary, "err", err)
+			note = fmt.Sprintf("(automatic) %s approved your proposal (%s) but carrying it out failed: %v. The reply was: %q.", owner, proposal.Summary, err, m.Text)
 		} else {
-			slog.Info("ran approved action", "task", name, "action", proposal.String(), "result", result)
-			note = fmt.Sprintf("(automatic) %s approved your proposal and it was carried out: %s; %s. The reply was: %q. Verify that it fixed the problem, then report.", owner, proposal, result, m.Text)
+			slog.Info("ran approved action", "task", name, "action", proposal.Summary, "result", result)
+			note = fmt.Sprintf("(automatic) %s approved your proposal and it was carried out: %s; %s. The reply was: %q. Verify that it fixed the problem, then report.", owner, proposal.Summary, result, m.Text)
 		}
 	case proposal != nil:
-		note = fmt.Sprintf("%s did not approve your proposal (%s); nothing was changed. The reply was: %s", owner, proposal, m.Text)
+		note = fmt.Sprintf("%s did not approve your proposal (%s); nothing was changed. The reply was: %s", owner, proposal.Summary, m.Text)
 	default:
 		note = m.Text
 	}
@@ -982,23 +986,6 @@ func (h *Harness) Report(ctx context.Context, name, text string) error {
 		text = "**What** The agent finished without a reply."
 	}
 	return h.TaskSend(ctx, name, truncate(text, h.cfg.MaxMessageChars))
-}
-
-// Propose sends the agent's message with an action the owner can approve.
-func (h *Harness) Propose(ctx context.Context, name string, a kube.Action, text string) error {
-	if err := a.Validate(h.cfg.ProtectedNamespace); err != nil {
-		return &UserError{err.Error()}
-	}
-	text = strings.TrimSpace(text)
-	if err := h.checkLength(text); err != nil {
-		return err
-	}
-	msg := fmt.Sprintf("%s\n**Proposed** %s %s `%s/%s`\nReply **yes** to run it, or say what to do instead.", text, a.Type, a.Kind, a.Namespace, a.Name)
-	if err := h.TaskSend(ctx, name, msg); err != nil {
-		return err
-	}
-	h.update(name, func(t *Task) { t.Proposal, t.Asked = &a, true })
-	return nil
 }
 
 // Inbox returns and clears the replies queued for a task.
@@ -1131,7 +1118,7 @@ func (h *Harness) Tasks() []Summary {
 		s := Summary{Name: t.Name, Title: t.Title, Repo: t.Repo, State: t.State, Created: t.Created,
 			Updated: t.Updated, Asked: t.Asked, PR: t.PR, Messages: t.Messages}
 		if t.Proposal != nil {
-			s.Proposal = t.Proposal.String()
+			s.Proposal = t.Proposal.Summary
 		}
 		out = append(out, s)
 	}

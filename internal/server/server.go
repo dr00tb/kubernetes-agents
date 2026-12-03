@@ -24,7 +24,6 @@ import (
 	"github.com/dr00tb/asre/internal/alerts"
 	"github.com/dr00tb/asre/internal/github"
 	"github.com/dr00tb/asre/internal/harness"
-	"github.com/dr00tb/asre/internal/kube"
 )
 
 type Server struct {
@@ -210,15 +209,19 @@ func (s *Server) notify(ask bool) func(http.ResponseWriter, *http.Request, strin
 }
 
 func (s *Server) propose(w http.ResponseWriter, r *http.Request, name string) {
-	var req struct {
-		kube.Action
-		Text string `json:"text"`
-	}
+	// {"action": "restart", "text": "...", and the action's parameters}
+	var req map[string]json.RawMessage
 	if err := decode(r, &req); err != nil {
 		fail(w, err)
 		return
 	}
-	if err := s.H.Propose(r.Context(), name, req.Action, req.Text); err != nil {
+	var action, text string
+	_ = json.Unmarshal(req["action"], &action)
+	_ = json.Unmarshal(req["text"], &text)
+	delete(req, "action")
+	delete(req, "text")
+	params, _ := json.Marshal(req)
+	if err := s.H.Propose(r.Context(), name, action, params, text); err != nil {
 		fail(w, err)
 		return
 	}

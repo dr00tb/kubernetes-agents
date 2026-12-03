@@ -12,6 +12,21 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+### Added
+
+- `TURN_TIMEOUT` (default `30m`, as before) sets how long one turn of the
+  agent may take.
+
+### Changed
+
+- What an agent can propose is no longer built in: the restart is one
+  registered action, and each action becomes a `propose_<name>` tool. The
+  `propose_restart` tool and its parameters are unchanged.
+- `asre agent propose-restart <ns> <kind>/<name> "<message>"` is
+  `asre agent propose restart '{"namespace":…,"kind":…,"name":…}' "<message>"`.
+- A proposal still waiting for an answer during the upgrade is dropped; the
+  owner's answer reaches the agent as an ordinary reply.
+
 ## [0.3.1] - 2026-12-03
 
 ### Added
