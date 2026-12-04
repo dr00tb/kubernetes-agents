@@ -12,6 +12,14 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-04
+
+### Fixed
+
+- ard: `kubectl` without `-n` used the `default` namespace, where an agent
+  may do nothing, so its first commands were refused. The kubeconfig now
+  names the idea's namespace.
+
 ## [0.4.7] - 2026-12-04
 
 ### Added
@@ -287,7 +295,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.7...HEAD
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.8...HEAD
+[0.4.8]: https://github.com/dr00tb/asre/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/dr00tb/asre/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/dr00tb/asre/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/dr00tb/asre/compare/v0.4.4...v0.4.5

@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -365,6 +366,17 @@ func (a *App) review(ctx context.Context, t harness.Task, v verdict) (string, er
 func (a *App) Mount(mux *http.ServeMux, task func(func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc) {
 	mux.HandleFunc("/kube/{token}/{rest...}", a.proxy)
 	mux.HandleFunc("/site/{token}/{rest...}", a.site)
+	// what the agent's kubeconfig needs besides the proxy's address
+	mux.HandleFunc("GET /task/kube", task(func(w http.ResponseWriter, r *http.Request, name string) {
+		t, _ := a.h.Task(name)
+		ns, _, err := a.namespaceOf(t)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"namespace": ns})
+	}))
 	mux.HandleFunc("POST /task/build", task(a.startBuild))
 	mux.HandleFunc("GET /task/build/{id}", task(a.buildStatus))
 	mux.HandleFunc("GET /build/{id}/context", a.buildContext)

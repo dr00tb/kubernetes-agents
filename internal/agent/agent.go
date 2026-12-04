@@ -535,6 +535,18 @@ func (e *Env) writeKubeconfig() error {
 	if e.Kubeconfig == "" {
 		return nil
 	}
+	// Without a namespace kubectl uses "default", where the agent may do
+	// nothing. A server that names none leaves it at that.
+	var kube struct {
+		Namespace string `json:"namespace"`
+	}
+	if err := e.call(http.MethodGet, "kube", nil, &kube); err != nil {
+		fmt.Fprintln(os.Stderr, "kubeconfig: no namespace:", err)
+	}
+	namespace := ""
+	if kube.Namespace != "" {
+		namespace = "\n    namespace: " + kube.Namespace
+	}
 	cfg := fmt.Sprintf(`apiVersion: v1
 kind: Config
 clusters:
@@ -544,9 +556,9 @@ clusters:
 contexts:
 - name: cluster
   context:
-    cluster: cluster
+    cluster: cluster%s
 current-context: cluster
-`, e.URL, e.Token)
+`, e.URL, e.Token, namespace)
 	if err := os.MkdirAll(filepath.Dir(e.Kubeconfig), 0o755); err != nil {
 		return err
 	}
