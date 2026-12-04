@@ -16,6 +16,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -59,7 +60,10 @@ type Task struct {
 	Inbox []string `json:"inbox"`
 	// Unread are the owner's messages the agent has not picked up yet; each
 	// gets a read receipt when it does.
-	Unread   []int64   `json:"unread,omitempty"`
+	Unread []int64 `json:"unread,omitempty"`
+	// Files are what the owner attached to messages for this task. The agent
+	// loop puts them in the workspace's attachments directory before a turn.
+	Files    []File    `json:"files,omitempty"`
 	Sent     []int64   `json:"sent"`
 	Messages []string  `json:"messages,omitempty"` // the last few, for /status
 	Asked    bool      `json:"asked"`
@@ -141,8 +145,8 @@ type Options struct {
 	Deleted func(ctx context.Context, t Task)
 	// Intake sees a message from the owner that quotes nothing before it is
 	// routed to a task. Returning true consumes it.
-	// received is the message's timestamp, for NewTask.Received.
-	Intake func(ctx context.Context, text string, received int64) bool
+	// Its timestamp and attachments are for NewTask.
+	Intake func(ctx context.Context, m signal.Message) bool
 }
 
 // New loads the stored state. agents are the agents tasks can run, by role;
@@ -225,6 +229,67 @@ func (h *Harness) kick() {
 // ------------------------------------------------------------------ submit
 
 // NewTask describes a task to start.
+// File is an attachment from the owner, under the name the agent sees.
+type File struct {
+	Name string `json:"name"` // unique in the task, safe as a file name
+	ID   string `json:"id"`   // the messenger's
+	Type string `json:"type"`
+	Size int64  `json:"size"`
+}
+
+var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
+
+// attach records attachments on t and returns what to tell the agent about
+// them, or "". Call it with h.mu held, or before t is shared.
+func attach(t *Task, atts []signal.Attachment) string {
+	if len(atts) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\nAttached, in /workspace/attachments (the Read tool opens images and PDFs):")
+	for _, a := range atts {
+		name := strings.Trim(unsafeName.ReplaceAllString(filepath.Base(a.Name), "-"), ".-")
+		if a.Name == "" || name == "" {
+			name = strings.Trim(unsafeName.ReplaceAllString(a.ID, "-"), ".-")
+		}
+		if len(name) > 80 {
+			name = name[len(name)-80:]
+		}
+		name = fmt.Sprintf("%d-%s", len(t.Files)+1, name)
+		t.Files = append(t.Files, File{Name: name, ID: a.ID, Type: a.Type, Size: a.Size})
+		fmt.Fprintf(&b, "\n- %s (%s, %d kB)", name, a.Type, (a.Size+999)/1000)
+	}
+	return b.String()
+}
+
+// Files lists what the owner has attached for a task.
+func (h *Harness) Files(name string) []File {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if t, ok := h.tasks[name]; ok && len(t.Files) > 0 {
+		return slices.Clone(t.Files)
+	}
+	return []File{}
+}
+
+// OpenFile opens one of a task's attachments by the name Files gives it.
+func (h *Harness) OpenFile(ctx context.Context, name, file string) (io.ReadCloser, File, error) {
+	for _, f := range h.Files(name) {
+		if f.Name != file {
+			continue
+		}
+		src, ok := h.msg.(interface {
+			Attachment(ctx context.Context, id string) (io.ReadCloser, error)
+		})
+		if !ok {
+			return nil, f, errors.New("attachments are not available")
+		}
+		body, err := src.Attachment(ctx, f.ID)
+		return body, f, err
+	}
+	return nil, File{}, &UserError{Msg: "no such attachment: " + file}
+}
+
 type NewTask struct {
 	Title  string // header of every message the task sends
 	Goal   string // the agent's first prompt
@@ -243,6 +308,8 @@ type NewTask struct {
 	// Received is the timestamp of the owner's message that asked for the
 	// task, if one did: it is marked read when the agent starts on it.
 	Received int64
+	// Attachments came with that message. The goal is told where they are.
+	Attachments []signal.Attachment
 }
 
 // ErrSkipped means the task was not created on purpose: one is already active
@@ -338,6 +405,7 @@ func (h *Harness) Submit(ctx context.Context, n NewTask) (string, error) {
 	if n.Received != 0 {
 		t.Unread = []int64{n.Received}
 	}
+	t.Goal += attach(t, n.Attachments)
 	h.tasks[name] = t
 	if n.Group == "" {
 		h.created = append(h.created, now)
@@ -1040,7 +1108,7 @@ func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
 		h.sendRaw(ctx, h.statusText())
 		return
 	}
-	if m.Quoted == 0 && h.opts.Intake != nil && h.opts.Intake(ctx, m.Text, m.Timestamp) {
+	if m.Quoted == 0 && h.opts.Intake != nil && h.opts.Intake(ctx, m) {
 		return
 	}
 	h.mu.Lock()
@@ -1118,10 +1186,14 @@ func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
 	case proposal != nil:
 		note = fmt.Sprintf("%s did not approve your proposal (%s); nothing was changed. The reply was: %s", owner, proposal.Summary, m.Text)
 	default:
-		note = fmt.Sprintf("Reply from %s on Signal: %s", owner, m.Text)
+		text := m.Text
+		if text == "" {
+			text = "(no text, only attachments)"
+		}
+		note = fmt.Sprintf("Reply from %s on Signal: %s", owner, text)
 	}
 	h.update(name, func(t *Task) {
-		t.Inbox = append(t.Inbox, note)
+		t.Inbox = append(t.Inbox, note+attach(t, m.Attachments))
 		if m.Timestamp != 0 {
 			t.Unread = append(t.Unread, m.Timestamp)
 		}

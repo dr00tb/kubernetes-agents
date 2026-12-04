@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"time"
 )
 
@@ -100,14 +101,78 @@ func (c *Client) Read(ctx context.Context, timestamps []int64) error {
 	return nil
 }
 
-// Message is a text message from the owner.
-type Message struct {
-	Text      string
-	Quoted    int64 // timestamp of the message it quotes, or 0
-	Timestamp int64 // identifies the message, for Read
+// Attachment is a file the owner sent with a message. signal-cli keeps it;
+// Attachment fetches it.
+type Attachment struct {
+	ID   string `json:"id"`
+	Name string `json:"name"` // as the owner's device named it; often empty for photos
+	Type string `json:"type"`
+	Size int64  `json:"size"`
 }
 
-// Listen calls handle for every text message the owner sends, until ctx ends.
+// longText is how Signal carries a message too long for its text field
+// (about 2000 characters): the field holds the beginning and this
+// attachment the whole of it.
+const longText = "text/x-signal-plain"
+
+// Attachment opens a received attachment.
+func (c *Client) Attachment(ctx context.Context, id string) (io.ReadCloser, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL+"/v1/attachments/"+url.PathEscape(id), nil)
+	if err != nil {
+		return nil, err
+	}
+	hc := c.HTTP
+	if hc == nil {
+		// no overall timeout: an attachment can be large
+		hc = &http.Client{}
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode/100 != 2 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
+		resp.Body.Close()
+		return nil, fmt.Errorf("signal attachment: HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(raw))
+	}
+	return resp.Body, nil
+}
+
+// expand replaces the text of a long message with all of it.
+func (c *Client) expand(ctx context.Context, m *Message) {
+	var rest []Attachment
+	for _, a := range m.Attachments {
+		if a.Type != longText {
+			rest = append(rest, a)
+			continue
+		}
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		body, err := c.Attachment(ctx, a.ID)
+		if err == nil {
+			var raw []byte
+			raw, err = io.ReadAll(io.LimitReader(body, 1<<20))
+			body.Close()
+			if err == nil && len(raw) > 0 {
+				m.Text = string(raw)
+			}
+		}
+		cancel()
+		if err != nil {
+			slog.Warn("reading the rest of a long message; using its beginning", "err", err)
+		}
+	}
+	m.Attachments = rest
+}
+
+// Message is a message from the owner: text, attachments or both.
+type Message struct {
+	Text        string
+	Quoted      int64 // timestamp of the message it quotes, or 0
+	Timestamp   int64 // identifies the message, for Read
+	Attachments []Attachment
+}
+
+// Listen calls handle for every message the owner sends, until ctx ends.
 // It reconnects when the connection drops, and calls onState whenever it
 // starts or stops hearing: signal-cli keeps no history, so what the owner
 // sends in between is lost, and the caller may want to say so.
@@ -145,6 +210,7 @@ func (c *Client) listenOnce(ctx context.Context, handle func(Message), onState f
 	sc.Buffer(make([]byte, 64*1024), 32<<20)
 	for sc.Scan() {
 		if m, ok := c.parse(sc.Bytes()); ok {
+			c.expand(ctx, &m)
 			handle(m)
 		}
 	}
@@ -163,8 +229,14 @@ func (c *Client) parse(line []byte) (Message, bool) {
 				SourceUUID  string `json:"sourceUuid"`
 				Timestamp   int64  `json:"timestamp"`
 				DataMessage struct {
-					Message string `json:"message"`
-					Quote   struct {
+					Message     string `json:"message"`
+					Attachments []struct {
+						ID          string `json:"id"`
+						Filename    string `json:"filename"`
+						ContentType string `json:"contentType"`
+						Size        int64  `json:"size"`
+					} `json:"attachments"`
+					Quote struct {
 						ID int64 `json:"id"`
 					} `json:"quote"`
 				} `json:"dataMessage"`
@@ -175,8 +247,14 @@ func (c *Client) parse(line []byte) (Message, bool) {
 		return Message{}, false
 	}
 	env := frame.Params.Envelope
-	if env.SourceUUID != c.Owner || env.DataMessage.Message == "" {
+	if env.SourceUUID != c.Owner || (env.DataMessage.Message == "" && len(env.DataMessage.Attachments) == 0) {
 		return Message{}, false
 	}
-	return Message{Text: env.DataMessage.Message, Quoted: env.DataMessage.Quote.ID, Timestamp: env.Timestamp}, true
+	m := Message{Text: env.DataMessage.Message, Quoted: env.DataMessage.Quote.ID, Timestamp: env.Timestamp}
+	for _, a := range env.DataMessage.Attachments {
+		if a.ID != "" {
+			m.Attachments = append(m.Attachments, Attachment{ID: a.ID, Name: a.Filename, Type: a.ContentType, Size: a.Size})
+		}
+	}
+	return m, true
 }

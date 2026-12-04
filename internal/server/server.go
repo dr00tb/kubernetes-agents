@@ -78,6 +78,21 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /task/turn-done", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
 		reply(w, http.StatusOK, map[string]any{"continue": s.H.TurnDone(name)})
 	}))
+	mux.HandleFunc("GET /task/attachments", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
+		reply(w, http.StatusOK, map[string]any{"files": s.H.Files(name)})
+	}))
+	mux.HandleFunc("GET /task/attachments/{file}", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
+		body, f, err := s.H.OpenFile(r.Context(), name, r.PathValue("file"))
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		defer body.Close()
+		if f.Type != "" {
+			w.Header().Set("Content-Type", f.Type)
+		}
+		_, _ = io.Copy(w, body)
+	}))
 	mux.HandleFunc("GET /task/repo", s.task(s.repo))
 	mux.HandleFunc("POST /task/pull-request", s.task(s.pullRequest))
 	mux.HandleFunc("POST /task/tool/{tool}", s.task(func(w http.ResponseWriter, r *http.Request, name string) {

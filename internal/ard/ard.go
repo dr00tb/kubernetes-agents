@@ -30,6 +30,7 @@ import (
 	"github.com/dr00tb/asre/internal/github"
 	"github.com/dr00tb/asre/internal/harness"
 	"github.com/dr00tb/asre/internal/kube"
+	"github.com/dr00tb/asre/internal/signal"
 	"gopkg.in/yaml.v3"
 )
 
@@ -253,12 +254,12 @@ func (a *App) deleted(ctx context.Context, t harness.Task) {
 var ideaWord = regexp.MustCompile(`(?is)^idea\b[:\s]*(.+)$`)
 
 // intake starts an idea from a message that begins with "idea".
-func (a *App) intake(ctx context.Context, text string, received int64) bool {
-	m := ideaWord.FindStringSubmatch(strings.TrimSpace(text))
+func (a *App) intake(ctx context.Context, msg signal.Message) bool {
+	m := ideaWord.FindStringSubmatch(strings.TrimSpace(msg.Text))
 	if m == nil {
 		return false
 	}
-	name, err := a.h.Submit(ctx, harness.NewTask{Goal: m[1], Received: received})
+	name, err := a.h.Submit(ctx, harness.NewTask{Goal: m[1], Received: msg.Timestamp, Attachments: msg.Attachments})
 	if err != nil {
 		slog.Error("starting idea", "err", err)
 		// the hourly limit has already told the owner

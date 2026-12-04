@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -89,6 +90,10 @@ func (f *fakeSignal) Read(ctx context.Context, timestamps []int64) error {
 	defer f.mu.Unlock()
 	f.read = append(f.read, timestamps...)
 	return nil
+}
+
+func (f *fakeSignal) Attachment(ctx context.Context, id string) (io.ReadCloser, error) {
+	return io.NopCloser(strings.NewReader("bytes of " + id)), nil
 }
 
 func (f *fakeSignal) receipts() []int64 {
@@ -739,4 +744,46 @@ func TestReadReceipts(t *testing.T) {
 		t.Fatalf("inbox: %v", got)
 	}
 	wait(1, 2, 3)
+}
+
+// Attachments reach the agent as files: the goal or the reply names them,
+// and the task can fetch exactly its own.
+func TestAttachments(t *testing.T) {
+	e := newEnv(t)
+	name, err := e.h.Submit(ctx, NewTask{Title: "x", Goal: "build this", Attachments: []signal.Attachment{
+		{ID: "abc.png", Type: "image/png", Size: 1500},
+		{ID: "def.pdf", Name: "../My Spec (v2).pdf", Type: "application/pdf", Size: 20},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := e.state(name)
+	want := "build this\n\nAttached, in /workspace/attachments (the Read tool opens images and PDFs):\n- 1-abc.png (image/png, 2 kB)\n- 2-My-Spec-v2-.pdf (application/pdf, 1 kB)"
+	if got.Goal != want {
+		t.Fatalf("goal:\n%q\nwant\n%q", got.Goal, want)
+	}
+	_ = e.h.step(ctx)
+	if err := e.h.TaskSend(ctx, name, "which one?"); err != nil {
+		t.Fatal(err)
+	}
+	e.h.OnMessage(ctx, signal.Message{Quoted: e.state(name).Sent[0], Attachments: []signal.Attachment{{ID: "ghi.jpg", Name: "abc.png", Type: "image/jpeg", Size: 1}}})
+	inbox := e.h.Inbox(name)
+	if len(inbox) != 1 || !strings.Contains(inbox[0], "(no text, only attachments)") || !strings.Contains(inbox[0], "- 3-abc.png (image/jpeg, 1 kB)") {
+		t.Fatalf("inbox: %q", inbox)
+	}
+	if files := e.h.Files(name); len(files) != 3 {
+		t.Fatalf("files: %+v", files)
+	}
+	body, f, err := e.h.OpenFile(ctx, name, "2-My-Spec-v2-.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := io.ReadAll(body)
+	if string(raw) != "bytes of def.pdf" || f.Type != "application/pdf" {
+		t.Fatalf("got %q %+v", raw, f)
+	}
+	other := submit(t, e.h, "other")
+	if _, _, err := e.h.OpenFile(ctx, other, "1-abc.png"); err == nil {
+		t.Fatal("a task opened another task's attachment")
+	}
 }

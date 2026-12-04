@@ -187,6 +187,66 @@ func (e *Env) message(endpoint string, body map[string]any) error {
 
 // ------------------------------------------------------------------ repo
 
+// attachments downloads what the owner has attached and the workspace does
+// not have yet.
+func (e *Env) attachments() error {
+	var list struct {
+		Files []struct {
+			Name string `json:"name"`
+		} `json:"files"`
+	}
+	if err := e.call(http.MethodGet, "attachments", nil, &list); err != nil {
+		return err
+	}
+	dir := filepath.Join(e.Workspace, "attachments")
+	for _, f := range list.Files {
+		name := filepath.Base(f.Name)
+		dst := filepath.Join(dir, name)
+		if _, err := os.Stat(dst); err == nil {
+			continue
+		}
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
+		if err := e.download("attachments/"+url.PathEscape(name), dst); err != nil {
+			return fmt.Errorf("%s: %w", name, err)
+		}
+	}
+	return nil
+}
+
+// download saves what a task endpoint returns as dst, or nothing if it fails.
+func (e *Env) download(endpoint, dst string) error {
+	req, err := http.NewRequest(http.MethodGet, e.URL+"/task/"+endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Task-Token", e.Token)
+	// e.HTTP gives up after a time that suits its small calls
+	resp, err := (&http.Client{Timeout: 10 * time.Minute}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2000))
+		return fmt.Errorf("failed (HTTP %d): %s", resp.StatusCode, bytes.TrimSpace(b))
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".part-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := io.Copy(tmp, resp.Body); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), dst)
+}
+
 func (e *Env) repoDir() string { return filepath.Join(e.Workspace, "repo") }
 
 func (e *Env) repo() error {
@@ -448,6 +508,10 @@ func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	dir := filepath.Join(e.Workspace, ".agent")
 	if err := e.call(http.MethodPost, "turn-start", map[string]any{}, nil); err != nil {
 		fmt.Fprintln(os.Stderr, "turn-start:", err)
+	}
+	if err := e.attachments(); err != nil {
+		fmt.Fprintln(os.Stderr, "attachments:", err)
+		prompt += "\n\n(automatic) Fetching the attachments failed: " + err.Error()
 	}
 	ctx, cancel := context.WithTimeout(ctx, e.TurnTimeout)
 	defer cancel()
