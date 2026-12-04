@@ -56,7 +56,10 @@ type Task struct {
 	Created   time.Time `json:"created"`
 	Updated   time.Time `json:"updated"`
 
-	Inbox    []string  `json:"inbox"`
+	Inbox []string `json:"inbox"`
+	// Unread are the owner's messages the agent has not picked up yet; each
+	// gets a read receipt when it does.
+	Unread   []int64   `json:"unread,omitempty"`
 	Sent     []int64   `json:"sent"`
 	Messages []string  `json:"messages,omitempty"` // the last few, for /status
 	Asked    bool      `json:"asked"`
@@ -138,7 +141,8 @@ type Options struct {
 	Deleted func(ctx context.Context, t Task)
 	// Intake sees a message from the owner that quotes nothing before it is
 	// routed to a task. Returning true consumes it.
-	Intake func(ctx context.Context, text string) bool
+	// received is the message's timestamp, for NewTask.Received.
+	Intake func(ctx context.Context, text string, received int64) bool
 }
 
 // New loads the stored state. agents are the agents tasks can run, by role;
@@ -235,6 +239,10 @@ type NewTask struct {
 	Ref     string            // branch to fetch instead of the default one
 	PRPaths []string          // replaces the agent's limit on what pull requests may change
 	Vars    map[string]string // the application's own record about the task
+
+	// Received is the timestamp of the owner's message that asked for the
+	// task, if one did: it is marked read when the agent starts on it.
+	Received int64
 }
 
 // ErrSkipped means the task was not created on purpose: one is already active
@@ -326,6 +334,9 @@ func (h *Harness) Submit(ctx context.Context, n NewTask) (string, error) {
 		Role: n.Role, Group: n.Group, Ref: n.Ref, PRPaths: n.PRPaths, Vars: n.Vars,
 		Token: randHex(24), State: Pending,
 		Created: now, Inbox: []string{}, Sent: []int64{},
+	}
+	if n.Received != 0 {
+		t.Unread = []int64{n.Received}
 	}
 	h.tasks[name] = t
 	if n.Group == "" {
@@ -806,6 +817,35 @@ func (h *Harness) Tell(name, text string) error {
 
 // ------------------------------------------------------------------ owner
 
+// read sends the owner read receipts, if the messenger can. They are a
+// courtesy: a failure is logged and nothing else.
+func (h *Harness) read(ctx context.Context, timestamps []int64) {
+	r, ok := h.msg.(interface {
+		Read(ctx context.Context, timestamps []int64) error
+	})
+	if !ok || len(timestamps) == 0 || (len(timestamps) == 1 && timestamps[0] == 0) {
+		return
+	}
+	if err := r.Read(ctx, timestamps); err != nil {
+		slog.Warn("signal read receipt failed", "err", err)
+	}
+}
+
+// pickedUp marks the owner's messages a task was waiting to read as read.
+// Call it with h.mu held; the receipts are sent in the background.
+func (h *Harness) pickedUp(t *Task) {
+	if len(t.Unread) == 0 {
+		return
+	}
+	ts := t.Unread
+	t.Unread = nil
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		h.read(ctx, ts)
+	}()
+}
+
 func (h *Harness) sendRaw(ctx context.Context, text string) {
 	if _, err := h.msg.Send(ctx, text); err != nil {
 		slog.Error("signal send failed", "err", err)
@@ -984,11 +1024,23 @@ func (h *Harness) Cancel(name string) error {
 // asked anything, it cancels the one task there is. One that says only
 // "status", quoting nothing, is answered with the list of active tasks.
 func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
+	// whatever is not left for an agent to pick up has been dealt with here
+	defer func() {
+		h.mu.Lock()
+		for _, t := range h.tasks {
+			if slices.Contains(t.Unread, m.Timestamp) {
+				h.mu.Unlock()
+				return
+			}
+		}
+		h.mu.Unlock()
+		h.read(ctx, []int64{m.Timestamp})
+	}()
 	if m.Quoted == 0 && statusWord.MatchString(strings.TrimSpace(m.Text)) {
 		h.sendRaw(ctx, h.statusText())
 		return
 	}
-	if m.Quoted == 0 && h.opts.Intake != nil && h.opts.Intake(ctx, m.Text) {
+	if m.Quoted == 0 && h.opts.Intake != nil && h.opts.Intake(ctx, m.Text, m.Timestamp) {
 		return
 	}
 	h.mu.Lock()
@@ -1068,7 +1120,12 @@ func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
 	default:
 		note = fmt.Sprintf("Reply from %s on Signal: %s", owner, m.Text)
 	}
-	h.update(name, func(t *Task) { t.Inbox = append(t.Inbox, note) })
+	h.update(name, func(t *Task) {
+		t.Inbox = append(t.Inbox, note)
+		if m.Timestamp != 0 {
+			t.Unread = append(t.Unread, m.Timestamp)
+		}
+	})
 	slog.Info("queued a reply", "task", name)
 }
 
@@ -1138,13 +1195,20 @@ func (h *Harness) Inbox(name string) []string {
 	}
 	msgs := t.Inbox
 	t.Inbox = []string{}
+	h.pickedUp(t)
 	h.save(t)
 	return msgs
 }
 
 // TurnStart is called by the agent loop before each turn.
 func (h *Harness) TurnStart(name string) {
-	h.update(name, func(t *Task) { t.TurnSent = false })
+	h.update(name, func(t *Task) {
+		t.TurnSent = false
+		// the message that asked for the task; replies are marked by Inbox
+		if len(t.Inbox) == 0 {
+			h.pickedUp(t)
+		}
+	})
 }
 
 // TurnSent reports whether the task sent a message since its turn started.

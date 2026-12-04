@@ -12,6 +12,16 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.4.4] - 2026-12-04
+
+### Added
+
+- Read receipts. A message from the owner is marked read on Signal when
+  something has acted on it: at once when asre answers it itself (`status`,
+  `cancel`), and for a reply or an idea meant for an agent, when the agent
+  picks it up and starts working. The owner sees them if read receipts are
+  turned on in their Signal settings.
+
 ## [0.4.3] - 2026-12-04
 
 ### Fixed
@@ -240,7 +250,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.4...HEAD
+[0.4.4]: https://github.com/dr00tb/asre/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/dr00tb/asre/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/dr00tb/asre/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/dr00tb/asre/compare/v0.4.0...v0.4.1

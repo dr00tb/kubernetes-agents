@@ -253,12 +253,12 @@ func (a *App) deleted(ctx context.Context, t harness.Task) {
 var ideaWord = regexp.MustCompile(`(?is)^idea\b[:\s]*(.+)$`)
 
 // intake starts an idea from a message that begins with "idea".
-func (a *App) intake(ctx context.Context, text string) bool {
+func (a *App) intake(ctx context.Context, text string, received int64) bool {
 	m := ideaWord.FindStringSubmatch(strings.TrimSpace(text))
 	if m == nil {
 		return false
 	}
-	name, err := a.h.Submit(ctx, harness.NewTask{Goal: m[1]})
+	name, err := a.h.Submit(ctx, harness.NewTask{Goal: m[1], Received: received})
 	if err != nil {
 		slog.Error("starting idea", "err", err)
 		// the hourly limit has already told the owner

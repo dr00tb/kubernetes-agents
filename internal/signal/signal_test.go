@@ -19,10 +19,10 @@ func TestParseTimestamp(t *testing.T) {
 func TestParse(t *testing.T) {
 	c := &Client{Bot: "bot", Owner: "me"}
 	frame := func(account, source, text string) []byte {
-		return []byte(`{"jsonrpc":"2.0","method":"receive","params":{"account":"` + account + `","envelope":{"sourceUuid":"` + source + `","dataMessage":{"message":"` + text + `","quote":{"id":42}}}}}`)
+		return []byte(`{"jsonrpc":"2.0","method":"receive","params":{"account":"` + account + `","envelope":{"sourceUuid":"` + source + `","timestamp":77,"dataMessage":{"message":"` + text + `","quote":{"id":42}}}}}`)
 	}
 	m, ok := c.parse(frame("bot", "me", "yes"))
-	if !ok || m.Text != "yes" || m.Quoted != 42 {
+	if !ok || m.Text != "yes" || m.Quoted != 42 || m.Timestamp != 77 {
 		t.Fatalf("got %+v %v", m, ok)
 	}
 	if _, ok := c.parse(frame("bot", "stranger", "yes")); ok {

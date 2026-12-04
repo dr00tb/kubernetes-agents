@@ -73,10 +73,38 @@ func parseTimestamp(raw []byte) int64 {
 	return ts
 }
 
+// Read tells the owner that their messages with those timestamps were read:
+// Signal shows it on each one, if they have read receipts turned on.
+func (c *Client) Read(ctx context.Context, timestamps []int64) error {
+	for _, ts := range timestamps {
+		body, _ := json.Marshal(map[string]any{"recipient": c.Owner, "receipt_type": "read", "timestamp": ts})
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.URL+"/v1/receipts/"+c.Bot, bytes.NewReader(body))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		hc := c.HTTP
+		if hc == nil {
+			hc = &http.Client{Timeout: 30 * time.Second}
+		}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return err
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if resp.StatusCode/100 != 2 {
+			return fmt.Errorf("signal receipt: HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(raw))
+		}
+	}
+	return nil
+}
+
 // Message is a text message from the owner.
 type Message struct {
-	Text   string
-	Quoted int64 // timestamp of the message it quotes, or 0
+	Text      string
+	Quoted    int64 // timestamp of the message it quotes, or 0
+	Timestamp int64 // identifies the message, for Read
 }
 
 // Listen calls handle for every text message the owner sends, until ctx ends.
@@ -133,6 +161,7 @@ func (c *Client) parse(line []byte) (Message, bool) {
 			Account  string `json:"account"`
 			Envelope struct {
 				SourceUUID  string `json:"sourceUuid"`
+				Timestamp   int64  `json:"timestamp"`
 				DataMessage struct {
 					Message string `json:"message"`
 					Quote   struct {
@@ -149,5 +178,5 @@ func (c *Client) parse(line []byte) (Message, bool) {
 	if env.SourceUUID != c.Owner || env.DataMessage.Message == "" {
 		return Message{}, false
 	}
-	return Message{Text: env.DataMessage.Message, Quoted: env.DataMessage.Quote.ID}, true
+	return Message{Text: env.DataMessage.Message, Quoted: env.DataMessage.Quote.ID, Timestamp: env.Timestamp}, true
 }

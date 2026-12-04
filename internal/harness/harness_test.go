@@ -81,6 +81,20 @@ type fakeSignal struct {
 	mu   sync.Mutex
 	sent []string
 	ts   int64
+	read []int64
+}
+
+func (f *fakeSignal) Read(ctx context.Context, timestamps []int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.read = append(f.read, timestamps...)
+	return nil
+}
+
+func (f *fakeSignal) receipts() []int64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.read)
 }
 
 func (f *fakeSignal) Send(ctx context.Context, text string) (int64, error) {
@@ -684,4 +698,45 @@ func TestTurnSent(t *testing.T) {
 	if e.h.TurnSent(a) {
 		t.Fatal("turn-start did not reset")
 	}
+}
+
+// The owner sees a message as read once something acted on it: at once when
+// asre answers it itself, and for one meant for an agent, when the agent
+// picks it up.
+func TestReadReceipts(t *testing.T) {
+	e := newEnv(t)
+	wait := func(want ...int64) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for !slices.Equal(e.sig.receipts(), want) {
+			if time.Now().After(deadline) {
+				t.Fatalf("receipts: %v, want %v", e.sig.receipts(), want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	e.h.OnMessage(ctx, signal.Message{Text: "status", Timestamp: 1})
+	wait(1)
+
+	name, err := e.h.Submit(ctx, NewTask{Title: "x", Goal: "g", Received: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = e.h.step(ctx)
+	wait(1)
+	e.h.TurnStart(name)
+	wait(1, 2)
+
+	if err := e.h.TaskSend(ctx, name, "found it"); err != nil {
+		t.Fatal(err)
+	}
+	e.h.OnMessage(ctx, signal.Message{Text: "and another thing", Timestamp: 3, Quoted: e.state(name).Sent[0]})
+	wait(1, 2)
+	// a turn starting before the agent has fetched the reply does not claim it
+	e.h.TurnStart(name)
+	wait(1, 2)
+	if got := e.h.Inbox(name); len(got) != 1 {
+		t.Fatalf("inbox: %v", got)
+	}
+	wait(1, 2, 3)
 }

@@ -44,6 +44,8 @@ asre run ─────┼─> asre serve ─gRPC─> ax-server ─> task sandb
   (no quote needed when it is the only task), or run `asre cancel <task>`:
   the sandbox is deleted, whatever it was doing.
 - **Status.** Send `status` on Signal for the list of active tasks.
+- **Read receipts.** A message is marked read on Signal once it has been
+  acted on: for one meant for an agent, when the agent picks it up.
 - **Missed replies.** signal-cli keeps no history, so a reply sent while asre
   could not listen (a restart, signal-cli down) is lost. When a task is
   waiting for one, asre says so once it listens again.
