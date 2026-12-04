@@ -12,6 +12,28 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-04
+
+### Added
+
+- Progress. While a turn runs, the agent loop reports what Claude Code is
+  doing: how many tool calls, how many tokens, the latest call and the
+  agent's latest words. The owner sees it three ways:
+  - `status` on Signal shows it for every running task;
+  - every `PROGRESS_EVERY` (default `15m`, `0` for never) of a turn, a
+    **Progress** message;
+  - once, a **Possibly stuck** message when the agent has made the very
+    same call 8 times in a row.
+
+  Quoting either message reaches the task, like any of its own.
+
+### Changed
+
+- `transcript.log` in a sandbox now holds Claude Code's event stream (JSON
+  lines) instead of only each turn's final words.
+- Reporting that nothing is happening does not count as activity, so
+  `RUN_TIMEOUT` still stops an agent that hangs.
+
 ## [0.4.8] - 2026-12-04
 
 ### Fixed
@@ -295,7 +317,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.8...HEAD
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.9...HEAD
+[0.4.9]: https://github.com/dr00tb/asre/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/dr00tb/asre/compare/v0.4.7...v0.4.8
 [0.4.7]: https://github.com/dr00tb/asre/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/dr00tb/asre/compare/v0.4.5...v0.4.6

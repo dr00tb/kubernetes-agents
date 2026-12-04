@@ -33,6 +33,7 @@ type Config struct {
 	Reinvestigate   time.Duration // a still-firing source is picked up again after this
 	RunTimeout      time.Duration // a running task with no activity for this long is stopped
 	TurnTimeout     time.Duration // how long one turn of the agent may take
+	ProgressEvery   time.Duration // how often a running turn tells the owner where it is; 0: never
 	MaxMessageChars int
 	OwnerName       string
 	AdminToken      string // bearer token for /api; the API is disabled without one
@@ -112,6 +113,7 @@ func FromEnv(app, version string) (*Config, error) {
 		{&c.Reinvestigate, "REINVESTIGATE_AFTER", "168h"},
 		{&c.RunTimeout, "RUN_TIMEOUT", "45m"},
 		{&c.TurnTimeout, "TURN_TIMEOUT", "30m"},
+		{&c.ProgressEvery, "PROGRESS_EVERY", "15m"},
 	}
 	for _, d := range durs {
 		if *d.dst, err = time.ParseDuration(env(d.key, d.def)); err != nil {
