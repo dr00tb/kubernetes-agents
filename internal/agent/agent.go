@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -70,7 +71,7 @@ func envFromOS(app string) *Env {
 }
 
 // Main runs `<app> agent <args>` and returns the exit code.
-func Main(app string, args []string) int {
+func Main(app, version string, args []string) int {
 	usage := strings.ReplaceAll(usage, "APP", app)
 	if len(args) == 0 {
 		fmt.Fprint(os.Stderr, usage)
@@ -123,6 +124,7 @@ func Main(app string, args []string) int {
 		}
 		err = e.pullRequest(rest[0], strings.Join(rest[1:], " "))
 	case "loop":
+		e.update(version)
 		err = e.loop(context.Background())
 	default:
 		err = errUsage
@@ -187,6 +189,52 @@ func (e *Env) message(endpoint string, body map[string]any) error {
 
 // ------------------------------------------------------------------ repo
 
+// update replaces this binary with the server's when they differ, and starts
+// over as it. A workspace gets the binary when it is built, but a task lives
+// across upgrades of the server: resumed days later, it would speak an older
+// protocol than the server expects (and not know of, say, attachments).
+// Failing to update is not fatal: the loop goes on as it is.
+func (e *Env) update(version string) {
+	guard := strings.ToUpper(e.App) + "_UPDATED"
+	if os.Getenv(guard) != "" {
+		return
+	}
+	var server struct {
+		Version string `json:"version"`
+	}
+	resp, err := e.HTTP.Get(e.URL + "/healthz")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "update:", err)
+		return
+	}
+	err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&server)
+	resp.Body.Close()
+	if err != nil || server.Version == "" || server.Version == version {
+		return
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "update:", err)
+		return
+	}
+	next := exe + ".next"
+	if err := e.fetch(e.URL+"/bin/"+e.App+"?v="+url.QueryEscape(server.Version), next); err != nil {
+		fmt.Fprintln(os.Stderr, "update:", err)
+		return
+	}
+	if err := os.Chmod(next, 0o755); err == nil {
+		err = os.Rename(next, exe)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "update:", err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "updated %s from %s to %s\n", e.App, version, server.Version)
+	if err := syscall.Exec(exe, os.Args, append(os.Environ(), guard+"=1")); err != nil {
+		fmt.Fprintln(os.Stderr, "update:", err)
+	}
+}
+
 // attachments downloads what the owner has attached and the workspace does
 // not have yet.
 func (e *Env) attachments() error {
@@ -217,7 +265,11 @@ func (e *Env) attachments() error {
 
 // download saves what a task endpoint returns as dst, or nothing if it fails.
 func (e *Env) download(endpoint, dst string) error {
-	req, err := http.NewRequest(http.MethodGet, e.URL+"/task/"+endpoint, nil)
+	return e.fetch(e.URL+"/task/"+endpoint, dst)
+}
+
+func (e *Env) fetch(from, dst string) error {
+	req, err := http.NewRequest(http.MethodGet, from, nil)
 	if err != nil {
 		return err
 	}

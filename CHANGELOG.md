@@ -12,6 +12,17 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-04
+
+### Fixed
+
+- A task started before an upgrade kept running the agent program its
+  workspace was built with, so it did not fetch attachments (or know
+  anything else added since). The agent loop now replaces itself with the
+  server's version when it starts or resumes.
+- For tasks whose agent is older than that, the message naming attachments
+  also says how to fetch one with `curl`.
+
 ## [0.4.5] - 2026-12-04
 
 ### Added
@@ -266,7 +277,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.5...HEAD
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.6...HEAD
+[0.4.6]: https://github.com/dr00tb/asre/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/dr00tb/asre/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/dr00tb/asre/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/dr00tb/asre/compare/v0.4.2...v0.4.3

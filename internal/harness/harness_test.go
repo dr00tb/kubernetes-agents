@@ -758,7 +758,7 @@ func TestAttachments(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := e.state(name)
-	want := "build this\n\nAttached, in /workspace/attachments (the Read tool opens images and PDFs):\n- 1-abc.png (image/png, 2 kB)\n- 2-My-Spec-v2-.pdf (application/pdf, 1 kB)"
+	want := "build this\n\nAttached, in /workspace/attachments (the Read tool opens images and PDFs):\n- 1-abc.png (image/png, 2 kB)\n- 2-My-Spec-v2-.pdf (application/pdf, 1 kB)\nIf one is not there, fetch it: curl -fsS --create-dirs -H \"X-Task-Token: $ASRE_TASK_TOKEN\" -o /workspace/attachments/NAME \"$ASRE_URL/task/attachments/NAME\""
 	if got.Goal != want {
 		t.Fatalf("goal:\n%q\nwant\n%q", got.Goal, want)
 	}

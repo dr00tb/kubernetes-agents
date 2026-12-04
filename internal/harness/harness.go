@@ -241,7 +241,7 @@ var unsafeName = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 // attach records attachments on t and returns what to tell the agent about
 // them, or "". Call it with h.mu held, or before t is shared.
-func attach(t *Task, atts []signal.Attachment) string {
+func attach(t *Task, atts []signal.Attachment, prefix string) string {
 	if len(atts) == 0 {
 		return ""
 	}
@@ -259,6 +259,9 @@ func attach(t *Task, atts []signal.Attachment) string {
 		t.Files = append(t.Files, File{Name: name, ID: a.ID, Type: a.Type, Size: a.Size})
 		fmt.Fprintf(&b, "\n- %s (%s, %d kB)", name, a.Type, (a.Size+999)/1000)
 	}
+	// a task started before attachments existed runs an agent that does not
+	// fetch them
+	b.WriteString("\nIf one is not there, fetch it: curl -fsS --create-dirs -H \"X-Task-Token: $" + prefix + "TASK_TOKEN\" -o /workspace/attachments/NAME \"$" + prefix + "URL/task/attachments/NAME\"")
 	return b.String()
 }
 
@@ -405,7 +408,7 @@ func (h *Harness) Submit(ctx context.Context, n NewTask) (string, error) {
 	if n.Received != 0 {
 		t.Unread = []int64{n.Received}
 	}
-	t.Goal += attach(t, n.Attachments)
+	t.Goal += attach(t, n.Attachments, h.cfg.Prefix())
 	h.tasks[name] = t
 	if n.Group == "" {
 		h.created = append(h.created, now)
@@ -1193,7 +1196,7 @@ func (h *Harness) OnMessage(ctx context.Context, m signal.Message) {
 		note = fmt.Sprintf("Reply from %s on Signal: %s", owner, text)
 	}
 	h.update(name, func(t *Task) {
-		t.Inbox = append(t.Inbox, note+attach(t, m.Attachments))
+		t.Inbox = append(t.Inbox, note+attach(t, m.Attachments, h.cfg.Prefix()))
 		if m.Timestamp != 0 {
 			t.Unread = append(t.Unread, m.Timestamp)
 		}

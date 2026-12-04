@@ -73,7 +73,7 @@ run, tasks and cancel read %[2]s_SERVER (default http://localhost:8080) and %[2]
 	case "serve":
 		err = a.serve()
 	case "agent":
-		os.Exit(agent.Main(a.Name, os.Args[2:]))
+		os.Exit(agent.Main(a.Name, a.Version, os.Args[2:]))
 	case "run":
 		err = a.run(os.Args[2:])
 	case "tasks":
