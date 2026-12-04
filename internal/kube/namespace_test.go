@@ -68,3 +68,23 @@ metadata:
 		t.Fatal("a manifest for another namespace was applied")
 	}
 }
+
+func TestBuildStatusStuck(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/jobs/"):
+			_, _ = io.WriteString(w, `{"status":{}}`)
+		case strings.HasSuffix(r.URL.Path, "/pods"):
+			_, _ = io.WriteString(w, `{"items":[{"metadata":{"name":"p"},"status":{"containerStatuses":[{"state":{"waiting":{"reason":"ImagePullBackOff","message":"no such image"}}}]}}]}`)
+		default:
+			t.Errorf("unexpected %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	token := filepath.Join(t.TempDir(), "token")
+	_ = os.WriteFile(token, []byte("tok"), 0o600)
+	done, ok, log, err := NewClient(srv.URL, "ard", token, srv.Client()).BuildStatus(context.Background(), "build-x")
+	if err != nil || !done || ok || !strings.Contains(log, "ImagePullBackOff") || !strings.Contains(log, "no such image") {
+		t.Fatalf("done=%v ok=%v log=%q err=%v", done, ok, log, err)
+	}
+}
