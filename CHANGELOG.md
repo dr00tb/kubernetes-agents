@@ -12,6 +12,14 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-04
+
+### Fixed
+
+- ard: a build whose pod could not start (an image that cannot be pulled,
+  a missing Secret) left the agent waiting until the Job's deadline. It is
+  now reported as failed, with the reason.
+
 ## [0.4.2] - 2026-12-04
 
 ### Added
@@ -232,7 +240,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/dr00tb/asre/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/dr00tb/asre/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/dr00tb/asre/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/dr00tb/asre/compare/v0.3.1...v0.4.0

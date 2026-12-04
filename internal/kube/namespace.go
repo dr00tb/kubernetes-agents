@@ -241,8 +241,16 @@ echo "pushed $IMAGE"`
 	return c.send(ctx, http.MethodPost, "/apis/batch/v1/namespaces/"+c.Namespace+"/jobs", "application/json", body, nil)
 }
 
+// stuck are the reasons a container waits for that do not pass on their own.
+var stuck = map[string]bool{
+	"ImagePullBackOff": true, "ErrImagePull": true, "InvalidImageName": true,
+	"CreateContainerConfigError": true, "CreateContainerError": true,
+}
+
 // BuildStatus reports whether the build Job of that name has finished and
-// succeeded, and the end of its log.
+// succeeded, and the end of its log. A build whose pod cannot start counts
+// as failed, with the reason as its log: the Job itself would only say so
+// when its deadline passes.
 func (c *Client) BuildStatus(ctx context.Context, name string) (done, ok bool, log string, err error) {
 	var job struct {
 		Status struct {
@@ -259,11 +267,26 @@ func (c *Client) BuildStatus(ctx context.Context, name string) (done, ok bool, l
 			Metadata struct {
 				Name string `json:"name"`
 			} `json:"metadata"`
+			Status struct {
+				ContainerStatuses []struct {
+					State struct {
+						Waiting *struct {
+							Reason  string `json:"reason"`
+							Message string `json:"message"`
+						} `json:"waiting"`
+					} `json:"state"`
+				} `json:"containerStatuses"`
+			} `json:"status"`
 		} `json:"items"`
 	}
 	sel := url.QueryEscape("job-name=" + name)
 	if err := c.send(ctx, http.MethodGet, "/api/v1/namespaces/"+c.Namespace+"/pods?labelSelector="+sel, "", nil, &pods); err != nil || len(pods.Items) == 0 {
 		return done, ok, "", nil
+	}
+	for _, cs := range pods.Items[0].Status.ContainerStatuses {
+		if w := cs.State.Waiting; w != nil && stuck[w.Reason] && !done {
+			return true, false, fmt.Sprintf("the build could not start (%s): %s. This is a problem with the build setup, not with your Dockerfile.", w.Reason, w.Message), nil
+		}
 	}
 	var raw []byte
 	// the log is a convenience: a pod that has not started yet has none
