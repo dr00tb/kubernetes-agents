@@ -44,6 +44,10 @@ asre run ─────┼─> asre serve ─gRPC─> ax-server ─> task sandb
   (no quote needed when it is the only task), or run `asre cancel <task>`:
   the sandbox is deleted, whatever it was doing.
 - **Status.** Send `status` on Signal for the list of active tasks.
+- **Web pages.** With `FIRECRAWL_URL` set, agents have a `web_fetch` tool:
+  asre fetches the page through Firecrawl, so the sandbox needs no internet
+  access. Keep that Firecrawl away from internal addresses, since agents
+  choose what it fetches.
 - **Attachments.** Files sent on Signal, with a message or alone, are in the
   agent's `/workspace/attachments` when its turn starts.
 - **Read receipts.** A message is marked read on Signal once it has been
@@ -129,6 +133,7 @@ Environment variables, with defaults:
 | `SIGNAL_URL`, `SIGNAL_RPC_ADDR` | signal-cli REST API and daemon JSON-RPC relay |
 | `SIGNAL_BOT_ACI`, `SIGNAL_ME_ACI` | required |
 | `GITHUB_TOKEN` | unset: no repository access, no pull requests |
+| `FIRECRAWL_URL` | unset: no `web_fetch` tool |
 | `PROTECTED_NAMESPACES` | `kube-system,longhorn-system` |
 | `TASK_DEBUG` | `false`: `true` allows `ax ssh` into tasks |
 

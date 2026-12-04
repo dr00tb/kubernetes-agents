@@ -30,6 +30,7 @@ import (
 	"github.com/dr00tb/asre/internal/server"
 	sig "github.com/dr00tb/asre/internal/signal"
 	"github.com/dr00tb/asre/internal/store"
+	"github.com/dr00tb/asre/internal/web"
 )
 
 // App is one of the commands.
@@ -139,6 +140,9 @@ func (a *App) serve() error {
 	opts, mount, bind, err := a.Setup(&Deps{Config: cfg, Agents: agents, Kube: kc, GitHub: repo})
 	if err != nil {
 		return err
+	}
+	if cfg.FirecrawlURL != "" {
+		opts.Tools = append(opts.Tools, (&web.Client{URL: cfg.FirecrawlURL}).Tool())
 	}
 	h, err := harness.New(cfg, ax, st, messenger, repo, agents, opts)
 	if err != nil {

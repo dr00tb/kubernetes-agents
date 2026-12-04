@@ -12,6 +12,16 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-04
+
+### Added
+
+- `web_fetch`, a tool for every agent when `FIRECRAWL_URL` is set: the
+  server asks that [Firecrawl](https://github.com/firecrawl/firecrawl)
+  instance for a page and returns it as markdown, 50,000 characters at a
+  time. A sandbox can then read the web without its gateway allowing it
+  onto the internet. Each fetch is logged with its task and address.
+
 ## [0.4.6] - 2026-12-04
 
 ### Fixed
@@ -277,7 +287,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.6...HEAD
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.7...HEAD
+[0.4.7]: https://github.com/dr00tb/asre/compare/v0.4.6...v0.4.7
 [0.4.6]: https://github.com/dr00tb/asre/compare/v0.4.5...v0.4.6
 [0.4.5]: https://github.com/dr00tb/asre/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/dr00tb/asre/compare/v0.4.3...v0.4.4
