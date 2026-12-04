@@ -12,6 +12,22 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-04
+
+### Added
+
+- Attachments. Pictures, PDFs and other files the owner sends on Signal,
+  with an idea or a reply or on their own, are put in the agent's
+  `/workspace/attachments` before its turn, and the message it gets names
+  them. asre keeps no copy: it serves a task its own attachments from
+  signal-cli.
+
+### Fixed
+
+- A message longer than about 2000 characters reached the agent cut off.
+  Signal carries the whole text of such a message as an attachment, which
+  is now read.
+
 ## [0.4.4] - 2026-12-04
 
 ### Added
@@ -250,7 +266,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.5...HEAD
+[0.4.5]: https://github.com/dr00tb/asre/compare/v0.4.4...v0.4.5
 [0.4.4]: https://github.com/dr00tb/asre/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/dr00tb/asre/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/dr00tb/asre/compare/v0.4.1...v0.4.2

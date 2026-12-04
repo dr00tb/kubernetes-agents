@@ -44,6 +44,8 @@ asre run ─────┼─> asre serve ─gRPC─> ax-server ─> task sandb
   (no quote needed when it is the only task), or run `asre cancel <task>`:
   the sandbox is deleted, whatever it was doing.
 - **Status.** Send `status` on Signal for the list of active tasks.
+- **Attachments.** Files sent on Signal, with a message or alone, are in the
+  agent's `/workspace/attachments` when its turn starts.
 - **Read receipts.** A message is marked read on Signal once it has been
   acted on: for one meant for an agent, when the agent picks it up.
 - **Missed replies.** signal-cli keeps no history, so a reply sent while asre
