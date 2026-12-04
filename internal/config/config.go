@@ -45,6 +45,7 @@ type Config struct {
 	GitHubToken        string
 	GitHubReviewToken  string // a second account, which reviews what the first one wrote
 	GitHubAPI          string
+	FirecrawlURL       string // unset: agents get no web_fetch tool
 	ProtectedNamespace map[string]bool
 	KubeAPI            string
 }
@@ -72,6 +73,7 @@ func FromEnv(app, version string) (*Config, error) {
 		GitHubToken:        os.Getenv("GITHUB_TOKEN"),
 		GitHubReviewToken:  os.Getenv("GITHUB_REVIEW_TOKEN"),
 		GitHubAPI:          env("GITHUB_API", "https://api.github.com"),
+		FirecrawlURL:       os.Getenv("FIRECRAWL_URL"),
 		KubeAPI:            env("KUBE_API", "https://kubernetes.default.svc"),
 		ProtectedNamespace: map[string]bool{},
 	}
