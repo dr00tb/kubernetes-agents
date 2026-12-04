@@ -579,7 +579,8 @@ func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, e.TurnTimeout)
 	defer cancel()
-	args := []string{"-p", prompt, sessionFlag, session, "--dangerously-skip-permissions"}
+	// the event stream, not only the final words: follow reports from it
+	args := []string{"-p", prompt, sessionFlag, session, "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"}
 	if cfgs := e.mcpConfigs(dir); len(cfgs) > 0 {
 		args = append(args, "--mcp-config")
 		args = append(args, cfgs...)
@@ -587,15 +588,28 @@ func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 	cmd := exec.CommandContext(ctx, "claude", args...)
 	cmd.Dir = e.Workspace
 	cmd.Env = append(os.Environ(), "PATH="+filepath.Join(e.Workspace, "bin")+":"+os.Getenv("PATH"))
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
 	errLog, _ := os.OpenFile(filepath.Join(dir, "errors.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if errLog != nil {
 		cmd.Stderr = errLog
 		defer errLog.Close()
 	}
-	runErr := cmd.Run()
-	appendFile(filepath.Join(dir, "transcript.log"), stdout.Bytes())
+	var final string
+	stream, runErr := cmd.StdoutPipe()
+	if runErr == nil {
+		runErr = cmd.Start()
+	}
+	if runErr == nil {
+		transcript, _ := os.OpenFile(filepath.Join(dir, "transcript.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+		var log io.Writer
+		if transcript != nil {
+			log = transcript
+		}
+		final = e.follow(stream, log)
+		if transcript != nil {
+			transcript.Close()
+		}
+		runErr = cmd.Wait()
+	}
 	var turn struct {
 		Sent bool `json:"sent"`
 	}
@@ -603,7 +617,7 @@ func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
 		return
 	}
 	// the server shortens a fallback to its message limit
-	text := truncate(strings.TrimSpace(stdout.String()), 4000)
+	text := truncate(strings.TrimSpace(final), 4000)
 	if runErr != nil {
 		tail, _ := os.ReadFile(filepath.Join(dir, "errors.log"))
 		if len(tail) > 250 {

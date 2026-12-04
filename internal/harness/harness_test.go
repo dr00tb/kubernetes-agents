@@ -787,3 +787,61 @@ func TestAttachments(t *testing.T) {
 		t.Fatal("a task opened another task's attachment")
 	}
 }
+
+// A running turn tells the owner where it is now and then, warns once if the
+// agent repeats itself, and shows in the status list.
+func TestProgress(t *testing.T) {
+	e := newEnv(t)
+	e.cfg.ProgressEvery = 15 * time.Minute
+	now := time.Now()
+	e.h.now = func() time.Time { return now }
+	name := submit(t, e.h, "a")
+	_ = e.h.step(ctx)
+	e.h.TurnStart(name)
+	sent := func() int { e.sig.mu.Lock(); defer e.sig.mu.Unlock(); return len(e.sig.sent) }
+	before := sent()
+
+	now = now.Add(5 * time.Minute)
+	e.h.Progress(ctx, name, Progress{Steps: 12, Last: "Bash: kubectl get pods", Said: "Checking the pods.", Tokens: 1_250_000, Written: 4200, Repeats: 2})
+	if sent() != before {
+		t.Fatalf("told the owner too early: %q", e.sig.last())
+	}
+	e.h.OnMessage(ctx, signal.Message{Text: "status"})
+	want := "5m into this turn: 12 steps, 1.2M tokens (4k written).\nLatest, 0s ago: `Bash: kubectl get pods`\n“Checking the pods.”"
+	if got := e.sig.last(); !strings.Contains(got, want) {
+		t.Fatalf("status:\n%s\nwant it to contain\n%s", got, want)
+	}
+
+	now = now.Add(11 * time.Minute)
+	e.h.Progress(ctx, name, Progress{Steps: 12, Last: "Bash: kubectl get pods", Idle: 600})
+	if got := e.sig.last(); !strings.Contains(got, "**Progress** 16m into this turn: 12 steps") || !strings.Contains(got, "Latest, 10m ago") {
+		t.Fatalf("progress: %s", got)
+	}
+	// reporting that nothing happened is not activity
+	if idle := now.Sub(e.state(name).Updated); idle < 10*time.Minute {
+		t.Fatalf("a report without new steps counted as activity: idle %s", idle)
+	}
+	if e.h.TurnSent(name) {
+		t.Fatal("a progress message counted as the agent's own")
+	}
+	n := sent()
+	e.h.Progress(ctx, name, Progress{Steps: 13})
+	if sent() != n {
+		t.Fatal("told the owner again right away")
+	}
+
+	e.h.Progress(ctx, name, Progress{Steps: 30, Last: "Bash: curl x", Repeats: 8})
+	if got := e.sig.last(); !strings.Contains(got, "**Possibly stuck**") || !strings.Contains(got, "(8 times in a row)") {
+		t.Fatalf("stuck: %s", got)
+	}
+	n = sent()
+	e.h.Progress(ctx, name, Progress{Steps: 31, Last: "Bash: curl x", Repeats: 9})
+	if sent() != n {
+		t.Fatal("warned twice")
+	}
+	// quoting a progress message reaches the task
+	e.h.OnMessage(ctx, signal.Message{Text: "try the other port", Quoted: e.state(name).Sent[len(e.state(name).Sent)-1]})
+	if got := e.h.Inbox(name); len(got) != 1 {
+		t.Fatalf("inbox: %v", got)
+	}
+}

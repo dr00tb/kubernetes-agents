@@ -43,7 +43,11 @@ asre run ─────┼─> asre serve ─gRPC─> ax-server ─> task sandb
 - **Cancel.** Reply `cancel` on Signal, quoting one of the task's messages
   (no quote needed when it is the only task), or run `asre cancel <task>`:
   the sandbox is deleted, whatever it was doing.
-- **Status.** Send `status` on Signal for the list of active tasks.
+- **Status.** Send `status` on Signal for the list of active tasks, and for
+  each running one how long its turn has run, its tool calls and tokens, and
+  what it did last.
+- **Progress.** A long turn sends that itself every `PROGRESS_EVERY`, and a
+  warning if the agent makes the same call 8 times in a row.
 - **Web pages.** With `FIRECRAWL_URL` set, agents have a `web_fetch` tool:
   asre fetches the page through Firecrawl, so the sandbox needs no internet
   access. Keep that Firecrawl away from internal addresses, since agents
@@ -127,6 +131,7 @@ Environment variables, with defaults:
 | `DONE_TTL`, `AWAITING_TTL`, `REINVESTIGATE_AFTER` | `48h`, `168h`, `168h` |
 | `RUN_TIMEOUT` | `45m` with no activity stops a running task |
 | `TURN_TIMEOUT` | `30m`: the longest one turn of the agent may take |
+| `PROGRESS_EVERY` | `15m`: how often a running turn reports; `0` never |
 | `MAX_MESSAGE_CHARS` | `450` |
 | `OWNER_NAME` | `the owner` |
 | `ASRE_ADMIN_TOKEN` | unset: `/api` refuses every request |

@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +62,8 @@ type Task struct {
 	// Unread are the owner's messages the agent has not picked up yet; each
 	// gets a read receipt when it does.
 	Unread []int64 `json:"unread,omitempty"`
+	// Progress is the turn now running, or the last one.
+	Progress *Progress `json:"progress,omitempty"`
 	// Files are what the owner attached to messages for this task. The agent
 	// loop puts them in the workspace's attachments directory before a turn.
 	Files    []File    `json:"files,omitempty"`
@@ -1003,6 +1006,9 @@ func (h *Harness) statusText() string {
 		if t.PR != "" {
 			b.WriteString(", " + t.PR)
 		}
+		if t.State == Running && !t.Asked && t.Progress != nil && t.Progress.Tokens > 0 {
+			b.WriteString("\n" + t.Progress.summary(now))
+		}
 	}
 	if len(h.workspaces) == 0 {
 		b.WriteString("\n\nThe workspace is still being prepared; tasks start once it is ready.")
@@ -1275,10 +1281,109 @@ func (h *Harness) Inbox(name string) []string {
 	return msgs
 }
 
+// Progress is what the agent loop reports about a turn while it runs.
+type Progress struct {
+	Steps   int    `json:"steps"`   // tool calls
+	Last    string `json:"last"`    // the latest one, in a few words
+	Said    string `json:"said"`    // the agent's latest words to itself
+	Tokens  int64  `json:"tokens"`  // read and written, over all its requests
+	Written int64  `json:"written"` // of which written
+	Repeats int    `json:"repeats"` // how often in a row it has made the same call
+	Idle    int    `json:"idle"`    // seconds since the agent last did anything
+
+	Started time.Time `json:"started"`
+	At      time.Time `json:"at"`     // when this was reported
+	Told    time.Time `json:"told"`   // when the owner last heard about the turn
+	Warned  bool      `json:"warned"` // the owner was told it may be stuck
+}
+
+// stuckAfter is how many times in a row an agent makes the very same call
+// before the owner is told. Polling something a few times is ordinary.
+const stuckAfter = 8
+
+func count(n int64) string {
+	switch {
+	case n >= 1_000_000:
+		return fmt.Sprintf("%.1fM", float64(n)/1e6)
+	case n >= 1000:
+		return fmt.Sprintf("%dk", n/1000)
+	}
+	return strconv.FormatInt(n, 10)
+}
+
+// summary is p for the owner: one line of numbers, then what the agent is at.
+func (p *Progress) summary(now time.Time) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s into this turn: %d steps, %s tokens (%s written).", age(now.Sub(p.Started)), p.Steps, count(p.Tokens), count(p.Written))
+	if p.Last != "" {
+		quiet := now.Sub(p.At) + time.Duration(p.Idle)*time.Second
+		fmt.Fprintf(&b, "\nLatest, %s ago: `%s`", age(quiet), strings.ReplaceAll(p.Last, "`", "'"))
+		if p.Repeats >= 3 {
+			fmt.Fprintf(&b, " (%d times in a row)", p.Repeats)
+		}
+	}
+	if p.Said != "" {
+		fmt.Fprintf(&b, "\n“%s”", p.Said)
+	}
+	return b.String()
+}
+
+// Progress records what the agent loop reports about the running turn. From
+// time to time it tells the owner, and once if the agent looks stuck.
+func (h *Harness) Progress(ctx context.Context, name string, p Progress) {
+	h.mu.Lock()
+	t, ok := h.tasks[name]
+	if !ok || t.Progress == nil {
+		h.mu.Unlock()
+		return
+	}
+	now := h.now()
+	old := t.Progress
+	p.Started, p.Told, p.Warned, p.At = old.Started, old.Told, old.Warned, now
+	var tell string
+	switch {
+	case p.Repeats >= stuckAfter && !p.Warned:
+		p.Warned, p.Told = true, now
+		tell = "**Possibly stuck** It has made the same call " + strconv.Itoa(p.Repeats) + " times in a row. Reply `cancel` to stop it, or tell it what to do instead.\n" + p.summary(now)
+	case h.cfg.ProgressEvery > 0 && now.Sub(p.Told) >= h.cfg.ProgressEvery && !t.Asked:
+		p.Told = now
+		tell = "**Progress** " + p.summary(now)
+	}
+	t.Progress = &p
+	if p.Steps != old.Steps {
+		// doing something is activity; reporting that nothing happens is not
+		h.save(t)
+	} else if err := h.store.PutTask(t.Name, t); err != nil {
+		slog.Error("saving task", "task", t.Name, "err", err)
+	}
+	title := t.Title
+	h.mu.Unlock()
+	if tell == "" {
+		return
+	}
+	// not TaskSend: this is not the agent's message, so the turn still owes one
+	ts, err := h.msg.Send(ctx, fmt.Sprintf("🤖 **%s**\n\n%s", title, tell))
+	if err != nil {
+		slog.Error("signal send failed", "task", name, "err", err)
+		return
+	}
+	h.mu.Lock()
+	if t, ok := h.tasks[name]; ok {
+		// quoting it reaches the task, like any of its messages
+		t.Sent = append(t.Sent, ts)
+		if err := h.store.PutTask(t.Name, t); err != nil {
+			slog.Error("saving task", "task", t.Name, "err", err)
+		}
+	}
+	h.mu.Unlock()
+}
+
 // TurnStart is called by the agent loop before each turn.
 func (h *Harness) TurnStart(name string) {
 	h.update(name, func(t *Task) {
 		t.TurnSent = false
+		now := h.now()
+		t.Progress = &Progress{Started: now, At: now, Told: now}
 		// the message that asked for the task; replies are marked by Inbox
 		if len(t.Inbox) == 0 {
 			h.pickedUp(t)

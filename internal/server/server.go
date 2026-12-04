@@ -78,6 +78,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /task/turn-done", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
 		reply(w, http.StatusOK, map[string]any{"continue": s.H.TurnDone(name)})
 	}))
+	mux.HandleFunc("POST /task/progress", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
+		var p harness.Progress
+		if err := decode(r, &p); err != nil {
+			fail(w, err)
+			return
+		}
+		s.H.Progress(context.WithoutCancel(r.Context()), name, p)
+		reply(w, http.StatusOK, map[string]any{})
+	}))
 	mux.HandleFunc("GET /task/attachments", s.task(func(w http.ResponseWriter, r *http.Request, name string) {
 		reply(w, http.StatusOK, map[string]any{"files": s.H.Files(name)})
 	}))
