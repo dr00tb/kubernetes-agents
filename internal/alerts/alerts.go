@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dr00tb/asre/internal/harness"
+	"github.com/dr00tb/kubernetes-agents/internal/harness"
 )
 
 // Payload is the part of an Alertmanager webhook body asre reads.

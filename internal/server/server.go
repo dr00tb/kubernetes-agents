@@ -21,9 +21,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dr00tb/asre/internal/alerts"
-	"github.com/dr00tb/asre/internal/github"
-	"github.com/dr00tb/asre/internal/harness"
+	"github.com/dr00tb/kubernetes-agents/internal/alerts"
+	"github.com/dr00tb/kubernetes-agents/internal/github"
+	"github.com/dr00tb/kubernetes-agents/internal/harness"
 )
 
 type Server struct {

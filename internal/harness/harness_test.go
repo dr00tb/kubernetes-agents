@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dr00tb/asre/internal/axapi"
-	"github.com/dr00tb/asre/internal/config"
-	"github.com/dr00tb/asre/internal/signal"
-	"github.com/dr00tb/asre/internal/store"
+	"github.com/dr00tb/kubernetes-agents/internal/axapi"
+	"github.com/dr00tb/kubernetes-agents/internal/config"
+	"github.com/dr00tb/kubernetes-agents/internal/signal"
+	"github.com/dr00tb/kubernetes-agents/internal/store"
 )
 
 type fakeAX struct {

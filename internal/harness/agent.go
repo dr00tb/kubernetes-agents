@@ -10,7 +10,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/dr00tb/asre/internal/config"
+	"github.com/dr00tb/kubernetes-agents/internal/config"
 	"gopkg.in/yaml.v3"
 )
 

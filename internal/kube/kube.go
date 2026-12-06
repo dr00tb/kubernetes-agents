@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dr00tb/asre/internal/harness"
+	"github.com/dr00tb/kubernetes-agents/internal/harness"
 )
 
 const saDir = "/var/run/secrets/kubernetes.io/serviceaccount"

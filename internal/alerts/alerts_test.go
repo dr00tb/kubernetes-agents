@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dr00tb/asre/internal/harness"
+	"github.com/dr00tb/kubernetes-agents/internal/harness"
 )
 
 func TestTaskName(t *testing.T) {

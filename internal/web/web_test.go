@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/dr00tb/asre/internal/harness"
+	"github.com/dr00tb/kubernetes-agents/internal/harness"
 )
 
 func TestFetch(t *testing.T) {

@@ -1,16 +1,28 @@
 # Changelog
 
-All notable changes to asre, which was called axh up to 0.2.0. The format follows
+All notable changes to kubernetes-agents: asre and ard. The repository was
+called axh up to 0.2.0 and asre up to 0.4.9. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/); while it is 0.x, a minor release
 may change configuration or the agent interface, and says how under
 **Changed**.
 
 Releases are cut by pushing a `vX.Y.Z` tag. The release workflow publishes
-`ghcr.io/dr00tb/asre:X.Y.Z` and a GitHub release whose notes are that
+`ghcr.io/dr00tb/kubernetes-agents:X.Y.Z` and a GitHub release whose notes are that
 version's section below, so add one before tagging.
 
 ## [Unreleased]
+
+## [0.5.0] - 2026-12-06
+
+### Changed
+
+- The repository is now **kubernetes-agents**, since it holds two agents, asre
+  and ard. The binaries, their commands and their configuration keep their
+  names. To upgrade:
+  - the image is `ghcr.io/dr00tb/kubernetes-agents`; `ghcr.io/dr00tb/asre`
+    gets no releases after 0.4.9;
+  - the Go module is `github.com/dr00tb/kubernetes-agents`.
 
 ## [0.4.9] - 2026-12-04
 
@@ -317,18 +329,19 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/asre/compare/v0.4.9...HEAD
-[0.4.9]: https://github.com/dr00tb/asre/compare/v0.4.8...v0.4.9
-[0.4.8]: https://github.com/dr00tb/asre/compare/v0.4.7...v0.4.8
-[0.4.7]: https://github.com/dr00tb/asre/compare/v0.4.6...v0.4.7
-[0.4.6]: https://github.com/dr00tb/asre/compare/v0.4.5...v0.4.6
-[0.4.5]: https://github.com/dr00tb/asre/compare/v0.4.4...v0.4.5
-[0.4.4]: https://github.com/dr00tb/asre/compare/v0.4.3...v0.4.4
-[0.4.3]: https://github.com/dr00tb/asre/compare/v0.4.2...v0.4.3
-[0.4.2]: https://github.com/dr00tb/asre/compare/v0.4.1...v0.4.2
-[0.4.1]: https://github.com/dr00tb/asre/compare/v0.4.0...v0.4.1
-[0.4.0]: https://github.com/dr00tb/asre/compare/v0.3.1...v0.4.0
-[0.3.1]: https://github.com/dr00tb/asre/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/dr00tb/asre/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/dr00tb/asre/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/dr00tb/asre/releases/tag/v0.1.0
+[Unreleased]: https://github.com/dr00tb/kubernetes-agents/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.9...v0.5.0
+[0.4.9]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.8...v0.4.9
+[0.4.8]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.7...v0.4.8
+[0.4.7]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.6...v0.4.7
+[0.4.6]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.5...v0.4.6
+[0.4.5]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.4...v0.4.5
+[0.4.4]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.3...v0.4.4
+[0.4.3]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/dr00tb/kubernetes-agents/compare/v0.3.1...v0.4.0
+[0.3.1]: https://github.com/dr00tb/kubernetes-agents/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/dr00tb/kubernetes-agents/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/dr00tb/kubernetes-agents/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/dr00tb/kubernetes-agents/releases/tag/v0.1.0

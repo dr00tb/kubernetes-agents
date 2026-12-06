@@ -1,11 +1,24 @@
-# asre
+# kubernetes-agents
 
-An SRE agent on [AX](https://github.com/google/ax). When an alert fires, asre
-starts an agent in an AX sandbox to investigate it and keeps the owner in the
-loop over Signal: the agent reports what it found and asks when it needs a
-decision, and the owner replies from their phone. Anything with side effects
-(restarting a workload, opening a pull request with the fix) goes through
-asre, which holds the credentials the sandboxes never see.
+Agents that work in a Kubernetes cluster, on [AX](https://github.com/google/ax).
+Each runs in an AX sandbox and keeps the owner in the loop over Signal. There
+are two so far, built on one engine and shipped in one image:
+
+- **[asre](#asre)**, an SRE agent: alerts are investigated, reported, and
+  fixed by an approved restart or a pull request.
+- **[ard](#ard)**, agentic R&D: an idea becomes a namespace where a developer
+  agent builds and deploys a proof of concept and a reviewer agent checks it.
+
+Most of this README describes asre; [ard](#ard) says what it does differently.
+
+## asre
+
+When an alert fires, asre starts an agent in an AX sandbox to investigate it
+and keeps the owner in the loop over Signal: the agent reports what it found
+and asks when it needs a decision, and the owner replies from their phone.
+Anything with side effects (restarting a workload, opening a pull request with
+the fix) goes through asre, which holds the credentials the sandboxes never
+see.
 
 ```
 Alertmanager ─┐                          ┌─> Signal (owner)
@@ -202,8 +215,9 @@ than alerts, so raise `RUN_TIMEOUT`, `TURN_TIMEOUT` and `DONE_TTL`.
 ## Releases
 
 See [CHANGELOG.md](CHANGELOG.md). Add the version's section, then push a
-`vX.Y.Z` tag: the release workflow publishes `ghcr.io/dr00tb/asre:X.Y.Z` and a
-GitHub release with that section as its notes.
+`vX.Y.Z` tag: the release workflow publishes
+`ghcr.io/dr00tb/kubernetes-agents:X.Y.Z`, the image of both applications, and
+a GitHub release with that section as its notes.
 
 ## Development
 

@@ -15,7 +15,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/dr00tb/asre/internal/harness"
+	"github.com/dr00tb/kubernetes-agents/internal/harness"
 )
 
 // page is how much of a page one call returns: enough for most, and short of

@@ -12,7 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 
-	"github.com/dr00tb/asre/internal/kube"
+	"github.com/dr00tb/kubernetes-agents/internal/kube"
 )
 
 // maxContext is the largest build context an agent can send.

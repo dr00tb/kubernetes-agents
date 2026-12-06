@@ -1,4 +1,4 @@
-module github.com/dr00tb/asre
+module github.com/dr00tb/kubernetes-agents
 
 go 1.27.4
 

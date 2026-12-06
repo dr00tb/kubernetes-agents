@@ -12,13 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/dr00tb/asre/internal/axapi"
-	"github.com/dr00tb/asre/internal/config"
-	"github.com/dr00tb/asre/internal/github"
-	"github.com/dr00tb/asre/internal/harness"
-	"github.com/dr00tb/asre/internal/kube"
-	"github.com/dr00tb/asre/internal/signal"
-	"github.com/dr00tb/asre/internal/store"
+	"github.com/dr00tb/kubernetes-agents/internal/axapi"
+	"github.com/dr00tb/kubernetes-agents/internal/config"
+	"github.com/dr00tb/kubernetes-agents/internal/github"
+	"github.com/dr00tb/kubernetes-agents/internal/harness"
+	"github.com/dr00tb/kubernetes-agents/internal/kube"
+	"github.com/dr00tb/kubernetes-agents/internal/signal"
+	"github.com/dr00tb/kubernetes-agents/internal/store"
 )
 
 // fakeAX reports every task it was asked to create as running.

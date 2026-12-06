@@ -11,9 +11,9 @@ package main
 import (
 	"net/http"
 
-	"github.com/dr00tb/asre/internal/ard"
-	"github.com/dr00tb/asre/internal/cli"
-	"github.com/dr00tb/asre/internal/harness"
+	"github.com/dr00tb/kubernetes-agents/internal/ard"
+	"github.com/dr00tb/kubernetes-agents/internal/cli"
+	"github.com/dr00tb/kubernetes-agents/internal/harness"
 )
 
 // version is set at build time with -ldflags "-X main.version=..."

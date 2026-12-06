@@ -27,11 +27,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/dr00tb/asre/internal/config"
-	"github.com/dr00tb/asre/internal/github"
-	"github.com/dr00tb/asre/internal/harness"
-	"github.com/dr00tb/asre/internal/kube"
-	"github.com/dr00tb/asre/internal/signal"
+	"github.com/dr00tb/kubernetes-agents/internal/config"
+	"github.com/dr00tb/kubernetes-agents/internal/github"
+	"github.com/dr00tb/kubernetes-agents/internal/harness"
+	"github.com/dr00tb/kubernetes-agents/internal/kube"
+	"github.com/dr00tb/kubernetes-agents/internal/signal"
 	"gopkg.in/yaml.v3"
 )
 

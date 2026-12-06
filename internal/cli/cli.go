@@ -21,16 +21,16 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/dr00tb/asre/internal/agent"
-	"github.com/dr00tb/asre/internal/axapi"
-	"github.com/dr00tb/asre/internal/config"
-	"github.com/dr00tb/asre/internal/github"
-	"github.com/dr00tb/asre/internal/harness"
-	"github.com/dr00tb/asre/internal/kube"
-	"github.com/dr00tb/asre/internal/server"
-	sig "github.com/dr00tb/asre/internal/signal"
-	"github.com/dr00tb/asre/internal/store"
-	"github.com/dr00tb/asre/internal/web"
+	"github.com/dr00tb/kubernetes-agents/internal/agent"
+	"github.com/dr00tb/kubernetes-agents/internal/axapi"
+	"github.com/dr00tb/kubernetes-agents/internal/config"
+	"github.com/dr00tb/kubernetes-agents/internal/github"
+	"github.com/dr00tb/kubernetes-agents/internal/harness"
+	"github.com/dr00tb/kubernetes-agents/internal/kube"
+	"github.com/dr00tb/kubernetes-agents/internal/server"
+	sig "github.com/dr00tb/kubernetes-agents/internal/signal"
+	"github.com/dr00tb/kubernetes-agents/internal/store"
+	"github.com/dr00tb/kubernetes-agents/internal/web"
 )
 
 // App is one of the commands.
