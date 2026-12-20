@@ -13,6 +13,8 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 ### Added
 
 - Built-in agent tools: `Bash`, `Read`, `Write`, `Edit`, `Glob` and `Grep`.
@@ -406,7 +408,8 @@ task API is the same; every name changed.
 - State in SQLite. A resolved alert stays forgotten across restarts, the bug
   that suppressed the receiver's alerts.
 
-[Unreleased]: https://github.com/dr00tb/kubernetes-agents/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/dr00tb/kubernetes-agents/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/dr00tb/kubernetes-agents/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.9...v0.5.0
 [0.4.9]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.8...v0.4.9
 [0.4.8]: https://github.com/dr00tb/kubernetes-agents/compare/v0.4.7...v0.4.8
