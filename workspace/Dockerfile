@@ -5,11 +5,14 @@
 # Hardened Claude Code image carrying those. Build the same toolset on a
 # neutral Docker Hardened Debian base instead.
 #
-# Build and publish with dhi.io credentials, then pin the resulting digest in
-# the asre and ard workspace manifests in the GitOps repository:
+# The workspace-image GitHub Actions workflow builds and pushes this image to
+# ghcr.io/dr00tb/kubernetes-agents-workspace on changes to this directory and
+# weekly (Sunday) to pick up base image and package security updates. Update
+# the pinned digest in the GitOps workspace manifests after a rebuild.
+# Locally (with dhi.io credentials):
 #   docker build -f workspace/Dockerfile \
-#     -t harbor.internal.dr00tb.com/library/kubernetes-agents-workspace:1.0.0 workspace
-#   docker push harbor.internal.dr00tb.com/library/kubernetes-agents-workspace:1.0.0
+#     -t ghcr.io/dr00tb/kubernetes-agents-workspace:latest workspace
+#   docker push ghcr.io/dr00tb/kubernetes-agents-workspace:latest
 FROM dhi.io/debian-base:trixie-dev
 
 ENV DEBIAN_FRONTEND=noninteractive
