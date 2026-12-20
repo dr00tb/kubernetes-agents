@@ -4,54 +4,81 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
+
+	"github.com/dr00tb/kubernetes-agents/internal/llm"
 )
 
-func TestFollow(t *testing.T) {
+func TestProgress(t *testing.T) {
+	p := newProgress()
+	p.text("Checking the\n pods first.")
+	p.usage(llm.Usage{InputTokens: 112, OutputTokens: 8})
+	p.step("Bash", json.RawMessage(`{"command":"kubectl get pods","description":"List the pods"}`))
+	p.step("mcp__asre__web_fetch", json.RawMessage(`{"url":"https://example.com/a"}`))
+	if p.Steps != 2 || p.Last != "web_fetch: https://example.com/a" || p.Said != "Checking the pods first." ||
+		p.Tokens != 120 || p.Written != 8 || p.Repeats != 1 {
+		t.Fatalf("got %+v", p)
+	}
+	for range 2 {
+		p.step("Bash", json.RawMessage(`{"command":"kubectl get pods","description":"List the pods"}`))
+	}
+	if p.Repeats != 2 || p.Steps != 4 {
+		t.Fatalf("got %+v", p)
+	}
+	p.step("Bash", json.RawMessage(`{"command":"kubectl get pods","description":"List the pods"}`))
+	if p.Repeats != 3 || p.Last != "Bash: List the pods" {
+		t.Fatalf("got %+v", p)
+	}
+}
+
+func TestReportProgress(t *testing.T) {
+	type snapshot struct {
+		Steps   int
+		Last    string
+		Said    string
+		Tokens  int64
+		Written int64
+		Repeats int
+		Idle    int
+	}
 	var mu sync.Mutex
-	var got progress
+	var got []snapshot
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/task/progress" || r.Header.Get("X-Task-Token") != "tok" {
-			t.Errorf("unexpected %s", r.URL.Path)
+			t.Errorf("unexpected request %s", r.URL.Path)
+		}
+		var p snapshot
+		if err := json.NewDecoder(r.Body).Decode(&p); err != nil {
+			t.Errorf("decode: %v", err)
 		}
 		mu.Lock()
-		defer mu.Unlock()
-		_ = json.NewDecoder(r.Body).Decode(&got)
+		got = append(got, p)
+		mu.Unlock()
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	defer srv.Close()
 	e := &Env{App: "asre", URL: srv.URL, Token: "tok", HTTP: srv.Client()}
-	bash := `{"type":"assistant","message":{"id":"m%s","content":[{"type":"tool_use","name":"Bash","input":{"command":"kubectl get pods","description":"List the pods"}}],"usage":{"input_tokens":2,"cache_read_input_tokens":100,"cache_creation_input_tokens":10,"output_tokens":8}}}`
-	stream := strings.Join([]string{
-		`{"type":"system","subtype":"init"}`,
-		`{"type":"assistant","message":{"id":"m1","content":[{"type":"text","text":"Checking the\n pods first."}],"usage":{"input_tokens":2,"cache_read_input_tokens":100,"cache_creation_input_tokens":10,"output_tokens":8}}}`,
-		strings.Replace(bash, "%s", "1", 1), // the same message's second part: its usage counts once
-		strings.Replace(bash, "%s", "2", 1),
-		strings.Replace(bash, "%s", "3", 1),
-		`{"type":"assistant","message":{"id":"m4","content":[{"type":"tool_use","name":"mcp__asre__web_fetch","input":{"url":"https://example.com/a"}}]}}`,
-		`not json`,
-		`{"type":"result","result":"All done."}`,
-	}, "\n")
-	var log strings.Builder
-	if final := e.follow(strings.NewReader(stream), &log); final != "All done." {
-		t.Fatalf("final: %q", final)
+	p := newProgress()
+	e.reportProgress(p, false)
+	if len(got) != 0 {
+		t.Fatalf("unchanged progress was reported: %+v", got)
 	}
-	if log.String() != stream {
-		t.Fatal("the log is not the stream")
+	p.step("Read", json.RawMessage(`{"file_path":"/workspace/repo/main.go"}`))
+	e.reportProgress(p, false)
+	e.reportProgress(p, false)
+	if len(got) != 1 {
+		t.Fatalf("reports: %d", len(got))
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if got.Steps != 4 || got.Last != "web_fetch: https://example.com/a" || got.Said != "Checking the pods first." || got.Tokens != 360 || got.Written != 24 || got.Repeats != 1 {
-		t.Fatalf("got %+v", &got)
+	if got[0].Steps != 1 || got[0].Last != "Read: main.go" || got[0].Idle < 0 {
+		t.Fatalf("got %+v", got[0])
 	}
-	// the same call three times in a row
-	p := &progress{}
-	for _, id := range []string{"1", "2", "3"} {
-		p.add([]byte(strings.Replace(bash, "%s", id, 1)))
+	e.reportProgress(p, true)
+	if len(got) != 2 {
+		t.Fatalf("forced report missing: %d", len(got))
 	}
-	if p.Repeats != 3 || p.Last != "Bash: List the pods" {
-		t.Fatalf("got %+v", p)
+	// Idle grows between events.
+	if got[1].Idle < got[0].Idle {
+		t.Fatalf("idle went backwards: %+v", got)
 	}
 }

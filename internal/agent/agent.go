@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +17,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -459,75 +457,6 @@ func (e *Env) pullRequest(title, body string) error {
 
 // ------------------------------------------------------------------ loop
 
-var uuidRE = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-
-// loop is the task's command. It runs on every start of the sandbox,
-// including each resume after a suspend: the first run starts a Claude Code
-// session on the goal, later runs continue that session with the replies
-// that arrived, until there are none left.
-func (e *Env) loop(ctx context.Context) error {
-	dir := filepath.Join(e.Workspace, ".agent")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	if err := e.writeKubeconfig(); err != nil {
-		return err
-	}
-	sessionFile := filepath.Join(dir, "session")
-	if _, err := os.Stat(sessionFile); errors.Is(err, os.ErrNotExist) {
-		goal, err := os.ReadFile(os.Getenv("AX_GOAL_FILE"))
-		if err != nil {
-			return fmt.Errorf("reading the goal: %w", err)
-		}
-		id := sessionID()
-		if err := os.WriteFile(sessionFile, []byte(id), 0o644); err != nil {
-			return err
-		}
-		e.turn(ctx, string(goal), "--session-id", id)
-	}
-	id, err := os.ReadFile(sessionFile)
-	if err != nil {
-		return err
-	}
-	for {
-		var inbox struct {
-			Messages []string `json:"messages"`
-		}
-		if err := e.call(http.MethodGet, "inbox", nil, &inbox); err != nil {
-			return err
-		}
-		if len(inbox.Messages) > 0 {
-			// each message says who it is from
-			e.turn(ctx, strings.Join(inbox.Messages, "\n\n"), "--resume", strings.TrimSpace(string(id)))
-			continue
-		}
-		var done struct {
-			Continue bool `json:"continue"`
-		}
-		if err := e.call(http.MethodPost, "turn-done", nil, &done); err != nil {
-			return err
-		}
-		if !done.Continue {
-			return nil
-		}
-	}
-}
-
-// sessionID is AX's session id for the task when it is a UUID (Claude Code
-// requires one), otherwise a new one.
-func sessionID() string {
-	if f := os.Getenv("AX_SESSION_FILE"); f != "" {
-		if b, err := os.ReadFile(f); err == nil && uuidRE.MatchString(strings.TrimSpace(string(b))) {
-			return strings.TrimSpace(string(b))
-		}
-	}
-	b := make([]byte, 16)
-	_, _ = rand.Read(b)
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
 // writeKubeconfig points kubectl at the server's Kubernetes proxy for this
 // task. The task's token is part of the address: kubectl sends no credentials
 // over plain HTTP, and the sandbox's egress gateway is what carries it.
@@ -565,109 +494,11 @@ current-context: cluster
 	return os.WriteFile(e.Kubeconfig, []byte(cfg), 0o600)
 }
 
-// turn runs one Claude Code turn. The owner must always hear something, so if
-// the agent neither sent a message nor handed its work on, its output or
-// error is sent for it.
-func (e *Env) turn(ctx context.Context, prompt, sessionFlag, session string) {
-	dir := filepath.Join(e.Workspace, ".agent")
-	if err := e.call(http.MethodPost, "turn-start", map[string]any{}, nil); err != nil {
-		fmt.Fprintln(os.Stderr, "turn-start:", err)
-	}
-	if err := e.attachments(); err != nil {
-		fmt.Fprintln(os.Stderr, "attachments:", err)
-		prompt += "\n\n(automatic) Fetching the attachments failed: " + err.Error()
-	}
-	ctx, cancel := context.WithTimeout(ctx, e.TurnTimeout)
-	defer cancel()
-	// the event stream, not only the final words: follow reports from it
-	args := []string{"-p", prompt, sessionFlag, session, "--dangerously-skip-permissions", "--output-format", "stream-json", "--verbose"}
-	if cfgs := e.mcpConfigs(dir); len(cfgs) > 0 {
-		args = append(args, "--mcp-config")
-		args = append(args, cfgs...)
-	}
-	cmd := exec.CommandContext(ctx, "claude", args...)
-	cmd.Dir = e.Workspace
-	cmd.Env = append(os.Environ(), "PATH="+filepath.Join(e.Workspace, "bin")+":"+os.Getenv("PATH"))
-	errLog, _ := os.OpenFile(filepath.Join(dir, "errors.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if errLog != nil {
-		cmd.Stderr = errLog
-		defer errLog.Close()
-	}
-	var final string
-	stream, runErr := cmd.StdoutPipe()
-	if runErr == nil {
-		runErr = cmd.Start()
-	}
-	if runErr == nil {
-		transcript, _ := os.OpenFile(filepath.Join(dir, "transcript.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-		var log io.Writer
-		if transcript != nil {
-			log = transcript
-		}
-		final = e.follow(stream, log)
-		if transcript != nil {
-			transcript.Close()
-		}
-		runErr = cmd.Wait()
-	}
-	var turn struct {
-		Sent bool `json:"sent"`
-	}
-	if err := e.call(http.MethodGet, "turn", nil, &turn); err == nil && turn.Sent {
-		return
-	}
-	// the server shortens a fallback to its message limit
-	text := truncate(strings.TrimSpace(final), 4000)
-	if runErr != nil {
-		tail, _ := os.ReadFile(filepath.Join(dir, "errors.log"))
-		if len(tail) > 250 {
-			tail = tail[len(tail)-250:]
-		}
-		text = fmt.Sprintf("**What** The agent stopped with an error (%v).\n**Why** %s", runErr, bytes.TrimSpace(bytes.ToValidUTF8(tail, nil)))
-	}
-	if err := e.message("notify", map[string]any{"text": text, "fallback": true}); err != nil {
-		fmt.Fprintln(os.Stderr, "fallback notify failed:", err)
-	}
-}
-
-// mcpConfigs returns the MCP config files for Claude Code: the server's tools,
-// authenticated with this task's token (a Workspace's MCP servers cannot carry
-// per-task headers), and the Workspace's MCP servers, which AX writes to
-// AX_MCP_CONFIG_FILE.
-func (e *Env) mcpConfigs(dir string) []string {
-	var files []string
-	own, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{
-		e.App: map[string]any{"type": "http", "url": e.URL + "/mcp", "headers": map[string]string{"X-Task-Token": e.Token}},
-	}})
-	f := filepath.Join(dir, e.App+"-mcp.json")
-	if err := os.WriteFile(f, own, 0o600); err == nil {
-		files = append(files, f)
-	}
-	if ws := os.Getenv("AX_MCP_CONFIG_FILE"); ws != "" {
-		var cfg struct {
-			Servers map[string]any `json:"mcpServers"`
-		}
-		if b, err := os.ReadFile(ws); err == nil && json.Unmarshal(b, &cfg) == nil && len(cfg.Servers) > 0 {
-			files = append(files, ws)
-		}
-	}
-	return files
-}
-
 func truncate(s string, n int) string {
 	if r := []rune(s); len(r) > n {
 		return string(r[:n])
 	}
 	return s
-}
-
-func appendFile(path string, data []byte) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if err != nil {
-		return
-	}
-	defer f.Close()
-	_, _ = f.Write(data)
 }
 
 // tool calls one of the server's tools and prints its result.

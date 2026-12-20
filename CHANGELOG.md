@@ -13,6 +13,83 @@ version's section below, so add one before tagging.
 
 ## [Unreleased]
 
+### Added
+
+- Built-in agent tools: `Bash`, `Read`, `Write`, `Edit`, `Glob` and `Grep`.
+  `Read` opens text files, images and PDFs. Tools from the server's `/mcp` and
+  from the Workspace's MCP servers (`AX_MCP_CONFIG_FILE`) are exposed to the
+  model as `mcp__<server>__<tool>`.
+- Agent instructions: `AGENTS.md` or `CLAUDE.md` in the workspace (including
+  `.claude/CLAUDE.md` and `.claude/AGENTS.md`) and in the checked-out
+  repository (`repo/AGENTS.md`, `repo/CLAUDE.md`) are loaded into the system
+  prompt.
+
+### Changed
+
+- **The agent loop is built in and provider-agnostic**, replacing the Claude
+  Code CLI subprocess. It speaks the OpenAI Chat Completions or Anthropic
+  Messages wire protocol directly over HTTP. Progress, status, tool-call and
+  token counts and the fallback message when an agent sends nothing all come
+  from the new loop.
+- **Model providers are configured with `LLM_*` environment variables**,
+  replacing the Claude-specific ones:
+  - `LLM_PROVIDER`: `openai` (Chat Completions compatible) or `anthropic`
+    (Messages compatible);
+  - `LLM_BASE_URL`: the endpoint's base URL;
+  - `LLM_MODEL`: the model name;
+  - `LLM_API_KEY`: the key, which may be empty for local endpoints;
+  - `LLM_MAX_TOKENS`: optional cap on tokens per model reply.
+
+  There is no default provider, base URL or model. Secrets are still injected
+  by the AX Gateway, not placed in `agent.yaml`, and the Gateway must allow
+  egress to `LLM_BASE_URL`. For example, DeepSeek works over its
+  OpenAI-compatible endpoint (`https://api.deepseek.com` with
+  `LLM_PROVIDER: openai`) or its Anthropic-compatible one
+  (`https://api.deepseek.com/anthropic` with `LLM_PROVIDER: anthropic`).
+- A task's conversation is now kept in `/workspace/.agent/conversation.json`
+  instead of a Claude Code session, so it survives suspends and resumes.
+  `transcript.log` in the same directory now holds the loop's events as JSON
+  lines (user, assistant, tool, result, error) instead of Claude Code's event
+  stream, and `errors.log` records errors.
+- MCP tools are still provided by the server at `/mcp` and by the Workspace's
+  own MCP servers; the loop connects to them directly, without writing an MCP
+  config file for Claude Code.
+- Claude Code no longer needs to be installed in the workspace. The workspace
+  still needs the tools agents use, such as `git` and `kubectl`.
+- `LLM_*` settings are part of each task's environment, fixed when the task
+  is created: changing the provider applies to new tasks, so cancel and
+  restart tasks started before the change (their old Claude Code session is
+  not migrated into `conversation.json`).
+
+### Fixed
+
+- A turn interrupted by a crash or suspend while a tool call is out is
+  repaired when the task resumes: the unanswered call gets an error result, so
+  the next model request is a valid conversation.
+- Model tool calls with missing or duplicate ids, or arguments that are not a
+  JSON object, are normalized before they are saved or sent.
+- Tool results are limited to 300,000 characters of text (with a truncation
+  marker), so large outputs do not outgrow the context, and an empty model
+  response is reported as an error rather than ending a turn silently.
+- A turn that fails with an error writes it to `errors.log` and includes it in
+  the fallback message, so the owner always sees why the agent stopped.
+- A conversation that outgrows the model's context window is compacted
+  locally (the goal and recent work are kept, old history and oversized tool
+  results are omitted) and the request is retried, up to twice per turn.
+- Tool calls with missing or reused ids across turns get fresh unique ids,
+  empty tool results become `(no output)`, unsupported image content becomes
+  a text placeholder, and tool calls interrupted between turns are repaired
+  with error results before the next request.
+- Glob and Grep work when their search directory is a symlink, PDF text
+  extraction is bounded, and instruction files are read with size and UTF-8
+  limits.
+
+### Removed
+
+- The Claude Code subprocess and the requirement to install it in the
+  workspace, along with the Claude-specific `CLAUDE_CODE_OAUTH_TOKEN` and
+  `CLAUDE_CONFIG_DIR` environment variables from `agent.yaml` and the README.
+
 ## [0.5.0] - 2026-12-06
 
 ### Changed

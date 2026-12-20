@@ -50,9 +50,11 @@ asre run ─────┼─> asre serve ─gRPC─> ax-server ─> task sandb
 - **Reconciliation.** A task whose sandbox crashed, vanished or stopped
   mid-turn, or that idles past `RUN_TIMEOUT`, is closed with a message instead
   of holding a slot. Unused workspaces and untracked tasks are deleted hourly.
-- **Tools over MCP.** The agent's `notify`, `ask` and `propose_restart` are MCP
-  tools at `/mcp`; `asre agent loop` registers them with Claude Code alongside
-  the Workspace's own MCP servers.
+- **Tools.** Agents have built-in `Bash`, `Read`, `Write`, `Edit`, `Glob` and
+  `Grep` tools (`Read` opens images and PDFs). The agent's `notify`, `ask` and
+  `propose_restart` are MCP tools at `/mcp`; the loop also connects to the
+  Workspace's own MCP servers (`AX_MCP_CONFIG_FILE`). MCP tools are exposed to
+  the model as `mcp__<server>__<tool>` (for example `mcp__asre__notify`).
 - **Cancel.** Reply `cancel` on Signal, quoting one of the task's messages
   (no quote needed when it is the only task), or run `asre cancel <task>`:
   the sandbox is deleted, whatever it was doing.
@@ -103,9 +105,53 @@ branchPrefix: oncall/
 prPaths: [apps/, system/]       # none: anything outside .github/
 prNote: Merging deploys it through ArgoCD.
 env:
-  CLAUDE_CODE_OAUTH_TOKEN: sk-ant-oat01-placeholder   # the gateway swaps in the real one
-  CLAUDE_CONFIG_DIR: /workspace/.claude
+  LLM_PROVIDER: openai
+  LLM_BASE_URL: https://api.deepseek.com
+  LLM_MODEL: deepseek-flash
+  LLM_API_KEY: sk-placeholder   # the gateway swaps in the real one
 ```
+
+### Model provider
+
+The loop is built into `asre` and is provider-agnostic: it uses the OpenAI
+Chat Completions wire protocol or the Anthropic Messages wire protocol over
+plain HTTP, so switching models or providers is a change to `env` only. There
+is no default provider, base URL or model.
+
+| Variable | Meaning | Default |
+|---|---|---|
+| `LLM_PROVIDER` | `openai` (OpenAI Chat Completions compatible) or `anthropic` (Anthropic Messages compatible) | none: required |
+| `LLM_BASE_URL` | base URL of the endpoint | none: required |
+| `LLM_MODEL` | model name | none: required |
+| `LLM_API_KEY` | API key; may be empty for local endpoints | none; the gateway swaps in the real value |
+| `LLM_MAX_TOKENS` | positive integer cap on tokens per model reply | unset: omitted for OpenAI-compatible; `8192` for Anthropic-compatible |
+
+Secrets stay in the AX Gateway: it injects the real `LLM_API_KEY` (the value
+in `agent.yaml` is only a placeholder) and can set any of the other `LLM_*`
+variables; the Gateway must allow egress to `LLM_BASE_URL`.
+
+The example above is DeepSeek over the OpenAI-compatible protocol. DeepSeek
+also offers an Anthropic-compatible endpoint at
+`https://api.deepseek.com/anthropic`, with `LLM_PROVIDER: anthropic`; any
+compatible endpoint works the same way.
+
+Agent instructions are read from `AGENTS.md` (and `CLAUDE.md` for
+compatibility) in the workspace, including `.claude/AGENTS.md` and
+`.claude/CLAUDE.md`, and in the checked-out repository (`repo/AGENTS.md`,
+`repo/CLAUDE.md`), and included in the system prompt.
+
+The conversation is kept in `/workspace/.agent/conversation.json` across
+suspends and resumes; `/workspace/.agent/transcript.log` records each turn's
+events as JSON lines and `/workspace/.agent/errors.log` records errors.
+If a conversation outgrows the model's context window, older history is
+compacted locally and the request is retried, keeping the task goal and the
+most recent work.
+
+`LLM_*` settings are part of a task's environment and are fixed when the task
+is created, so changing the provider takes effect for new tasks. Cancel and
+restart older tasks (including tasks started before the Claude Code loop was
+replaced) to pick up the new settings; their old Claude Code session is not
+carried into `conversation.json`.
 
 The workspace gets asre in its setup:
 
@@ -113,6 +159,10 @@ The workspace gets asre in its setup:
 commands:
 - mkdir -p bin && curl -fsSL -o bin/asre "ASRE_URL/bin/asre?v=ASRE_VERSION" && chmod +x bin/asre
 ```
+
+Claude Code no longer needs to be installed in the workspace: the loop and its
+built-in tools are part of `asre`. The workspace must still provide the tools
+the agents use, such as `git` and `kubectl`.
 
 A Workspace is immutable, so its name is `asre-` plus a hash of the rendered
 manifest. Changing the file, or upgrading asre, creates a new one; asre builds
@@ -154,6 +204,10 @@ Environment variables, with defaults:
 | `FIRECRAWL_URL` | unset: no `web_fetch` tool |
 | `PROTECTED_NAMESPACES` | `kube-system,longhorn-system` |
 | `TASK_DEBUG` | `false`: `true` allows `ax ssh` into tasks |
+
+The `LLM_*` variables are not server settings: each agent's model provider is
+configured in its `agent.yaml` `env` and the AX Gateway. See
+[Model provider](#model-provider).
 
 ## ard
 
@@ -228,5 +282,8 @@ CGO_ENABLED=0 go build ./cmd/asre ./cmd/ard
 
 `internal/harness` is the engine both applications share; `cmd/asre` and
 `internal/ard` are what each adds to it through `harness.Options`.
+
+The sandbox agent loop and its tools are in `internal/agent`; the model
+provider adapters are in `internal/llm`.
 
 The AX client package is alpha; asre pins its version in `go.mod`.
