@@ -5,7 +5,6 @@ on:
     branches: [main]
     paths:
       - workspace/**
-      - .github/workflows/workspace-image.yaml
   schedule:
     # Weekly rebuild to pick up base image and package security updates.
     - cron: "23 3 * * 0"
@@ -52,9 +51,3 @@ jobs:
           echo "- Digest: \`$digest\`"
           echo "- Tags: \`$IMAGE:latest\`, \`$IMAGE:${GITHUB_SHA}\`"
         } >> "$GITHUB_STEP_SUMMARY"
-    - name: Make package public
-      continue-on-error: true
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        gh api --method PATCH "/user/packages/container/kubernetes-agents-workspace/visibility" -f visibility=public
